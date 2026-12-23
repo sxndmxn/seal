@@ -292,7 +292,7 @@ test "a word always makes the same wave, and another word does not" {
 test "the wave is a mirror image and stays inside its scale" {
     let f: Vec<f32> = []
     for _ in 0..64 * 64u64 { f.push(0.0) }
-    let sym = seal_field(std.bytes.of_str("sandman"), mut f, 64)
+    let sym = seal_field(std.bytes.of_str("sxndmxn"), mut f, 64)
     assert sym >= 5 && sym <= 11
     for y in 0..64u64 {
         for x in 0..64u64 {
