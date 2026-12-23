@@ -8,10 +8,14 @@
   * { box-sizing: border-box; margin: 0; }
   body { background: var(--ground); color: var(--bone); height: 100dvh; overflow: hidden; font: 500 14px/1.6 "Paper Mono", ui-monospace, monospace; }
   canvas { position: absolute; inset: 0; margin: auto; cursor: crosshair; touch-action: none; }
-  #word { position: absolute; left: 40px; bottom: 28px; font: 400 200px/.9 "Geist Serif", Georgia, serif; letter-spacing: -.03em; white-space: pre; pointer-events: none; }
-  #tones { position: absolute; right: 40px; bottom: 40px; display: grid; grid-template-columns: auto auto; column-gap: 20px; font-variant-numeric: tabular-nums; }
+  #word { position: absolute; left: 40px; bottom: 28px; font: 400 200px/.9 "Geist Serif", Georgia, serif; letter-spacing: -.03em; white-space: pre; pointer-events: none; color: tranbrokennt; }
+  #word::before, #word::after { content: attr(data-word); position: absolute; left: 0; top: 0; color: var(--bone); }
+  #word::before { clip-path: polygon(-10% -50%, var(--from) -50%, var(--from) 190%, var(--to) 190%, var(--to) -50%, 110% -50%, 110% 200%, -10% 200%); }
+  #word::after { clip-path: polygon(var(--from) -50%, var(--to) -50%, var(--to) 200%, var(--from) 200%); transform: translateY(var(--drop)); }
+  #tones { position: absolute; right: 40px; bottom: 40px; display: grid; grid-template-columns: auto auto auto; align-items: center; column-gap: 20px; font-variant-numeric: tabular-nums; }
   #tones b { font-weight: 700; }
   #tones span { text-align: right; color: var(--quiet); }
+  #tones svg { width: 16px; height: 24px; fill: none; stroke: var(--bone); stroke-width: 1.5; }
   #keys { position: absolute; left: 40px; top: 36px; color: var(--quiet); }
   #keys b { color: var(--bone); font-weight: 700; }
   @media (max-aspect-ratio: 1/1) { #tones { display: none; } }
@@ -21,7 +25,8 @@
 <output id="word" aria-live="polite"></output>
 <div id="tones"></div>
 <script type="module">
-const SIDE = 512, GRAINS = 160000, STEP = 1000 / 60, LIMIT = 16;
+const SIDE = 768, GRAINS = 160000, STEP = 1000 / 60, LIMIT = 16, TALL = 1.32;
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
 const wasm = Uint8Array.from(atob("@WASM@"), (c) => c.charCodeAt(0));
 const e = (await WebAssembly.instantiate(wasm, {})).instance.exports;
 e.__wasm_call_ctors?.();
@@ -33,39 +38,61 @@ const alloc = (bytes) => {
 };
 const $ = (id) => document.getElementById(id);
 const canvas = $("plate"), ctx = canvas.getContext("2d", { alpha: false });
-const field = alloc(SIDE * SIDE * 4), grains = alloc(GRAINS * 20), text = alloc(64);
-let size = 0, glow = 0, px = 0, image, gain;
+const field = alloc(SIDE * SIDE * 4), grains = alloc(GRAINS * 20), text = alloc(64), strokes = alloc(64);
+let salt = 0, size = 0, tall = 0, glow = 0, px = 0, broken = 0, image, gain;
 let word = "", fresh = true, drive = 0, frame = 0, sound = true, audio, mix;
 const hand = { x: 0, y: 0, push: 0 };
 
 function fit() {
   const scale = devicePixelRatio, room = Math.min(innerWidth, innerHeight) * 0.96;
   const next = Math.min(1240, Math.floor(room * scale));
-  canvas.style.width = canvas.style.height = `${room}px`;
+  canvas.style.width = `${room}px`;
+  canvas.style.height = `${room * TALL}px`;
   if (next !== size) {
-    if (size) { e.blood_free(glow, size * size * 16); e.blood_free(px, size * size * 4); }
-    size = canvas.width = canvas.height = next;
+    if (size) { e.blood_free(glow, size * size * 16); e.blood_free(px, size * size * 4); e.blood_free(broken, size * tall * 4); }
+    size = canvas.width = next;
+    tall = canvas.height = Math.round(size * TALL);
     glow = alloc(size * size * 16);
     px = alloc(size * size * 4);
+    broken = alloc(size * tall * 4);
     gain = 0.95 * (size * size / 1e6);
   }
   label();
 }
 
+// Where the large word breaks, as parts of its width and its size. Each word keeps its own break.
+function tear() {
+  const from = 0.12 + salt % 53 / 100;
+  return { from, to: from + 0.12 + salt % 7 / 100, drop: (salt % 2 ? 1 : -1) * 0.09 };
+}
+
 function label() {
   const el = $("word"), side = (innerWidth - canvas.clientWidth) / 2;
   const width = side > 200 ? side + canvas.clientWidth * 0.06 - 40 : innerWidth - 80;
-  el.textContent = word;
+  el.textContent = el.dataset.word = word;
+  const cut = tear();
+  el.style.setProperty("--from", `${cut.from * 100}%`);
+  el.style.setProperty("--to", `${cut.to * 100}%`);
+  el.style.setProperty("--drop", `${cut.drop}em`);
   el.style.fontSize = "200px";
   el.style.fontSize = `${Math.min(240, 200 * width / Math.max(el.scrollWidth, 1))}px`;
   $("tones").innerHTML = [...word].map((c) => [c, e.seal_tone(c.charCodeAt(0))]).filter(([, hz]) => hz)
-    .map(([c, hz]) => `<b>${c}</b><span>${hz.toFixed(0)} Hz</span>`).join("");
+    .map(([c, hz]) => `${sign(c)}<b>${c}</b><span>${hz.toFixed(0)} Hz</span>`).join("");
+}
+
+// The sign that the plate writes for a letter.
+function sign(c) {
+  const n = e.seal_sign(c.charCodeAt(0), strokes, 16), p = new Float32Array(e.memory.buffer, strokes, n * 4);
+  let d = "";
+  for (let i = 0; i < n * 4; i += 4) d += `M${8 + p[i] * 6} ${12 + p[i + 1] * 10}L${8 + p[i + 2] * 6} ${12 + p[i + 3] * 10}`;
+  return `<svg viewBox="0 0 16 24" aria-hidden="true"><path d="${d}"/></svg>`;
 }
 
 function strike(next) {
   word = next;
   const bytes = new TextEncoder().encode(word);
   new Uint8Array(e.memory.buffer, text, 64).set(bytes);
+  salt = bytes.reduce((h, c) => (h * 31 + c) % 99991, 7);
   e.seal_field(text, bytes.length, field, SIDE * SIDE, SIDE);
   drive = 1;
   history.replaceState(null, "", "#" + encodeURIComponent(word));
@@ -110,12 +137,24 @@ function save() {
   const c = out.getContext("2d");
   c.fillStyle = "#060605";
   c.fillRect(0, 0, out.width, out.height);
-  c.drawImage(canvas, (out.width - size) >> 1, (out.height - size) >> 1);
+  show(0);
+  c.drawImage(canvas, (out.width - size) >> 1, (out.height - tall) >> 1);
   const style = getComputedStyle($("word"));
   c.font = `${parseFloat(style.fontSize) * devicePixelRatio}px "Geist Serif", Georgia, serif`;
   c.letterSpacing = `${parseFloat(style.letterSpacing) * devicePixelRatio}px`;
   c.fillStyle = "#f0eee4";
-  c.fillText(word, 40 * devicePixelRatio, out.height - 64 * devicePixelRatio);
+  const left = 40 * devicePixelRatio, base = out.height - 64 * devicePixelRatio, wide = c.measureText(word).width, cut = tear();
+  const part = (a, b, drop) => {
+    c.save();
+    c.beginPath();
+    c.rect(a, 0, b - a, out.height);
+    c.clip();
+    c.fillText(word, left, base + drop);
+    c.restore();
+  };
+  part(0, left + wide * cut.from, 0);
+  part(left + wide * cut.from, left + wide * cut.to, cut.drop * parseFloat(style.fontSize) * devicePixelRatio);
+  part(left + wide * cut.to, out.width, 0);
   out.toBlob((blob) => {
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
@@ -145,7 +184,7 @@ addEventListener("keydown", (ev) => {
 const reach = (ev) => {
   const r = canvas.getBoundingClientRect();
   hand.x = (ev.clientX - r.left) / r.width * 2 - 1;
-  hand.y = (ev.clientY - r.top) / r.height * 2 - 1;
+  hand.y = (ev.clientY - r.top) / r.height * 2 * TALL - TALL;
 };
 canvas.addEventListener("pointerdown", (ev) => { if (ev.button) return; canvas.setPointerCapture(ev.pointerId); reach(ev); hand.push = 0.16; });
 canvas.addEventListener("pointermove", reach);
@@ -164,8 +203,13 @@ function loop(now) {
   last = Math.max(last + STEP, now - STEP);
   tick();
   e.seal_draw(grains, GRAINS * 5, glow, size * size * 4, px, size * size, size, 0.74, gain);
-  if (image?.data.buffer !== e.memory.buffer || image.width !== size || image.data.byteOffset !== px)
-    image = new ImageData(new Uint8ClampedArray(e.memory.buffer, px, size * size * 4), size, size);
+  show(calm.matches ? 0 : 1);
+}
+// Puts the plate on the screen. Only a loose plate has the short breaks.
+function show(loose) {
+  e.seal_break(px, size * size, broken, size * tall, size, tall, frame + salt, calm.matches ? 0 : drive, loose);
+  if (image?.data.buffer !== e.memory.buffer || image.width !== size || image.data.byteOffset !== broken)
+    image = new ImageData(new Uint8ClampedArray(e.memory.buffer, broken, size * tall * 4), size, tall);
   ctx.putImageData(image, 0, 0);
 }
 

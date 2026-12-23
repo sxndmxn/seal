@@ -1,4 +1,4 @@
-<p align="center"><img src="art/sxndmxn.webp" width="640" alt="Red, blue and bone grains shake into the seal of the word sxndmxn"></p>
+<p align="center"><img src="art/sxndmxn.webp" width="640" alt="A broken plate of red, blue and bone grains settles into the seal of the word sxndmxn"></p>
 
 # seal
 
@@ -7,6 +7,10 @@ Type a word. Each letter plays a tone, and a vibrating plate shakes 160,000 grai
 ![Eight words and their seals: sxndmxn, blood, rabbit, ichor, sigil, wolf, saint and dog](art/words.jpg)
 
 The same word always makes the same seal. Red and blue show the two sides of the wave. Bone shows the lines where the plate is still.
+
+Each letter has its own sign, and the word repeats in that script on a spiral around the plate. In the middle, the letters become one mirrored stave. Then the picture breaks in vertical steps.
+
+The design follows Vodou veves, the seals of the Goetia, Icelandic staves, Aramaic incantation bowls, John Dee's Sigillum Dei and photographs of cymatic plates.
 
 ## Run it
 
@@ -28,4 +32,4 @@ just open rabbit
 
 ## How it works
 
-[`main.blood`](main.blood) calculates the wave, moves the grains and draws every pixel, compiled to WebAssembly. [`page.html`](page.html) handles the keys, the sound and the window.
+[`main.blood`](main.blood) calculates the wave, moves the grains, draws the plate and breaks it, compiled to WebAssembly. [`page.html`](page.html) handles the keys, the sound and the window.
