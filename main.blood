@@ -320,14 +320,34 @@ pub fn seal_field(text: [u8], mut field: [f32], n: u32) -> u32 {
     sym
 }
 
-/// The tone of one letter in hertz, on a minor pentatonic scale from 110 Hz.
-@export("seal_tone")
-pub fn seal_tone(byte: u32) -> f32 {
+/// Voices in one chord.
+pub const VOICES: u64 = 5
+
+/// Writes the chord of one letter to `out`, in hertz from low to high. Returns the number of voices.
+/// All chords use the notes of A minor, so any order of letters sounds in tune.
+@export("seal_chord")
+pub fn seal_chord(byte: u32, mut out: [f32]) -> u32 {
     let ls = letters([byte.to_u8()])
-    if ls.is_empty() { return 0.0 }
-    let steps: [f32; 5] = [0.0, 3.0, 5.0, 7.0, 10.0]
-    let l = ls[0].to_u64() % 15
-    110.0 * std.f32.exp2((steps[l % 5] + (l / 5).to_f32() * 12.0) / 12.0)
+    if ls.is_empty() || out.len() < VOICES { return 0 }
+    let l = ls[0].to_u64()
+    // Semitones above A at 110 Hz: Am9, Fmaj9, Cmaj9, G6/9, Dm9, Em11 and a chord of fourths on A.
+    let shapes: [[f32; 5]; 7] = [
+        [0.0, 7.0, 14.0, 15.0, 19.0],
+        [-4.0, 3.0, 10.0, 12.0, 19.0],
+        [3.0, 10.0, 14.0, 17.0, 19.0],
+        [-2.0, 5.0, 12.0, 14.0, 19.0],
+        [5.0, 8.0, 12.0, 15.0, 19.0],
+        [-5.0, 2.0, 10.0, 12.0, 17.0],
+        [0.0, 5.0, 10.0, 14.0, 17.0],
+    ]
+    let shape = shapes[l % 7]
+    // The next letters of the same shape open it: one or two inner voices go up an octave.
+    let lift = l / 7 % 3
+    for v in 0..VOICES {
+        let up: f32 = if v > 0 && v <= lift { 12.0 } else { 0.0 }
+        out[v] = 110.0 * std.f32.exp2((shape[v] + up) / 12.0)
+    }
+    VOICES.to_u32()
 }
 
 /// Spreads the grains evenly over the plate.
@@ -482,7 +502,7 @@ pub fn root(go: u32) -> u32 {
     seal_draw(grains, mut f, mut p, 1, 0.0, 0.0)
     let q: [u32; 1] = [0]
     seal_break(p, mut q, 1, 1, 0, 0.0, 0)
-    seal_field([0u8], mut f, 1) + seal_tone(65).to_u32() + seal_sign(0, mut grains)
+    seal_field([0u8], mut f, 1) + seal_sign(0, mut grains) + seal_chord(0, mut grains)
 }
 
 test "a word always makes the same wave, and another word does not" {
@@ -581,4 +601,19 @@ test "a break only moves pixels of the picture" {
     seal_break(p, mut q, 128, 168, 5, 1.0, 0)
     seal_break(p, mut still, 128, 168, 25, 1.0, 0)
     assert q == still
+}
+
+test "every letter sings a chord in A minor inside the range of a choir" {
+    let c: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0]
+    let scale: Vec<i64> = [0, 2, 3, 5, 7, 8, 10]
+    for b in 0..36u32 {
+        let byte = if b < 26 { 97 + b } else { 22 + b }
+        assert seal_chord(byte, mut c) == 5
+        for hz in c {
+            assert hz > 80.0 && hz < 800.0
+            let step = std.f32.floor(std.f32.log2(hz / 55.0) * 12.0 + 0.5).to_i64() % 12
+            assert scale.contains(step)
+        }
+    }
+    assert seal_chord(32, mut c) == 0
 }
