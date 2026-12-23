@@ -8,7 +8,7 @@
   * { box-sizing: border-box; margin: 0; }
   body { background: var(--ground); color: var(--bone); height: 100dvh; overflow: hidden; font: 500 14px/1.6 "Paper Mono", ui-monospace, monospace; }
   canvas { position: absolute; inset: 0; margin: auto; cursor: crosshair; touch-action: none; }
-  #word { position: absolute; left: 40px; bottom: 28px; font: 400 200px/.9 "Geist Serif", Georgia, serif; letter-spacing: -.03em; white-space: pre; pointer-events: none; color: tranbrokennt; }
+  #word { position: absolute; left: 40px; bottom: 28px; font: 400 200px/.9 "Geist Serif", Georgia, serif; letter-spacing: -.03em; white-space: pre; pointer-events: none; color: transparent; }
   #word::before, #word::after { content: attr(data-word); position: absolute; left: 0; top: 0; color: var(--bone); }
   #word::before { clip-path: polygon(-10% -50%, var(--from) -50%, var(--from) 190%, var(--to) 190%, var(--to) -50%, 110% -50%, 110% 200%, -10% 200%); }
   #word::after { clip-path: polygon(var(--from) -50%, var(--to) -50%, var(--to) 200%, var(--from) 200%); transform: translateY(var(--drop)); }
