@@ -1,0 +1,6 @@
+Package {
+    name: "seal"
+    version: "0.1.0"
+    entry: "seal.root"
+    ffi: Ffi { symbols: ["seal_*"] }
+}

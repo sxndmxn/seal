@@ -1,0 +1,337 @@
+/// A word becomes a standing wave on a round plate, and loose grains settle into its still lines.
+/// The host owns every buffer. This package holds no state, so one input always gives one picture.
+namespace seal
+
+pub const ORDERS: u64 = 4
+pub const RADII: u64 = 512
+pub const STEPS: u64 = 160
+/// Floats per grain: x, y, last x, last y, heat (its sign is the side of the wave).
+pub const STRIDE: u64 = 5
+/// The wallpaper black, #060605.
+const GROUND: u32 = 0xff050606
+
+@overflow(wrap)
+@inline
+fn mix(x: u32) -> u32 {
+    let h = x ^ (x >> 16)
+    h = h * 0x7feb352du32
+    h = h ^ (h >> 15)
+    h = h * 0x846ca68bu32
+    h ^ (h >> 16)
+}
+
+@overflow(wrap)
+@inline
+fn noise(i: u32, salt: u32) -> u32 { mix(i * 0x9e3779b9u32 + salt * 0x85ebca6bu32) }
+
+/// A signed fraction in -1..1 from sixteen bits.
+@inline
+fn signed16(bits: u32) -> f32 { (bits & 0xffffu32).to_f32() / 32767.5 - 1.0 }
+
+/// The letters and digits of a word as 0..35. Other bytes are silent.
+fn letters(text: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for b in text {
+        if b >= 'a' && b <= 'z' { out.push((b - 'a').to_u32()) }
+        if b >= 'A' && b <= 'Z' { out.push((b - 'A').to_u32()) }
+        if b >= '0' && b <= '9' { out.push((b - '0').to_u32() + 26) }
+    }
+    out
+}
+
+/// How many times the figure repeats around the plate: 5 to 11.
+fn symmetry(ls: [u32]) -> u32 {
+    let h: u32 = 17
+    for l in ls { h = mix(h ^ (l + 1)) }
+    5 + h % 7
+}
+
+/// Bessel function of the first kind, from its integral form.
+fn bessel(n: f32, x: f32) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..STEPS {
+        let t = (i.to_f32() + 0.5) * std.f32.PI / STEPS.to_f32()
+        sum += std.f32.cos(n * t - x * std.f32.sin(t))
+    }
+    sum / STEPS.to_f32()
+}
+
+/// Rings between the centre and the rim for one letter.
+@inline
+fn rings(l: u32, at: u64) -> f32 { 3.6 + (l % 9).to_f32() * 0.62 + (at % 3).to_f32() * 0.5 }
+
+/// Writes the wave of `text` on an `n` by `n` grid, scaled to -1..1. Returns the symmetry.
+@export("seal_field")
+pub fn seal_field(text: [u8], mut field: [f32], n: u32) -> u32 {
+    let ls = letters(text)
+    let sym = symmetry(ls)
+    let side = n.to_u64()
+    if field.len() < side * side { return 0 }
+    let radial: Vec<f32> = []
+    for _ in 0..ORDERS * RADII { radial.push(0.0) }
+    for i in 0..ls.len() {
+        let l = ls[i]
+        let order = (l.to_u64() + i) % ORDERS
+        let turns = order.to_f32() * sym.to_f32()
+        // A wave of high order starts far from the centre, so give it a shorter wavelength.
+        let k = (rings(l, i) + turns * 0.32) * std.f32.PI
+        let sign: f32 = if (l / 4 + i.to_u32()) % 2 == 0 { 1.0 } else { -1.0 }
+        for r in 0..RADII {
+            let x = r.to_f32() / (RADII - 1).to_f32() * k
+            radial[order * RADII + r] += sign * bessel(turns, x)
+        }
+    }
+    let peak: f32 = 0.0001
+    let half = (side - 1).to_f32() * 0.5
+    for y in 0..side {
+        for x in 0..side {
+            let dx = (x.to_f32() - half) / half
+            let dy = (y.to_f32() - half) / half
+            let d = std.f32.min((dx * dx + dy * dy).sqrt(), 1.0) * (RADII - 1).to_f32()
+            let r = std.f32.floor(d).to_u64()
+            let r1 = if r + 1 < RADII { r + 1 } else { r }
+            let f = d - r.to_f32()
+            // Mirror symmetry about the vertical axis.
+            let c1 = std.f32.cos(std.f32.atan2(dx, -dy) * sym.to_f32())
+            let c2 = 2.0 * c1 * c1 - 1.0
+            let c3 = c1 * (2.0 * c2 - 1.0)
+            let w: [f32; 4] = [1.0, c1, c2, c3]
+            let u: f32 = 0.0
+            for o in 0..ORDERS {
+                let a = radial[o * RADII + r]
+                let b = radial[o * RADII + r1]
+                u += (a + (b - a) * f) * w[o]
+            }
+            // The rim is always still, so grains close the seal with a ring.
+            let e = std.f32.min((dx * dx + dy * dy).sqrt() / 0.975, 1.0)
+            let e4 = e * e * e * e
+            u = u * (1.0 - e4 * e4 * e4)
+            field[y * side + x] = u
+            peak = std.f32.max(peak, u.abs())
+        }
+    }
+    for i in 0..side * side { field[i] = field[i] / peak }
+    sym
+}
+
+/// The tone of one letter in hertz, on a minor pentatonic scale from 110 Hz.
+@export("seal_tone")
+pub fn seal_tone(byte: u32) -> f32 {
+    let ls = letters([byte.to_u8()])
+    if ls.is_empty() { return 0.0 }
+    let steps: [f32; 5] = [0.0, 3.0, 5.0, 7.0, 10.0]
+    let l = ls[0].to_u64() % 15
+    110.0 * std.f32.exp2((steps[l % 5] + (l / 5).to_f32() * 12.0) / 12.0)
+}
+
+/// Spreads the grains evenly over the plate.
+@export("seal_scatter")
+pub fn seal_scatter(mut grains: [f32], seed: u32) {
+    for i in 0..grains.len() / STRIDE {
+        let h = noise(i.to_u32(), seed)
+        let r = ((h & 0xffffu32).to_f32() / 65535.0).sqrt() * 0.99
+        let a = (h >> 16).to_f32() / 65536.0 * std.f32.TAU
+        let g = i * STRIDE
+        grains[g] = r * std.f32.cos(a)
+        grains[g + 1] = r * std.f32.sin(a)
+        grains[g + 2] = grains[g]
+        grains[g + 3] = grains[g + 1]
+        grains[g + 4] = 0.0
+    }
+}
+
+/// How light a grain is, 0..1. About six in ten are heavy and settle.
+@inline
+fn weight(i: u64) -> f32 {
+    let w = (noise(i.to_u32(), 0x51u32) & 0xffffu32).to_f32() / 65535.0
+    std.f32.smoothstep(0.5, 0.75, w)
+}
+
+/// Moves each grain once. `drive` is how hard the plate shakes, 0..1.
+/// The pointer pushes grains out of a circle at (`px`, `py`) when `push` is above zero.
+@export("seal_step")
+pub fn seal_step(mut grains: [f32], field: [f32], n: u32, drive: f32, frame: u32, px: f32, py: f32, push: f32) {
+    let side = n.to_u64()
+    if side < 4 || field.len() < side * side { return }
+    let half = (side - 1).to_f32() * 0.5
+    let cell = 1.0 / half
+    for i in 0..grains.len() / STRIDE {
+        let g = i * STRIDE
+        let x = grains[g]
+        let y = grains[g + 1]
+        let fx = std.f32.clamp((x + 1.0) * half, 0.0, (side - 2).to_f32() + 0.999)
+        let fy = std.f32.clamp((y + 1.0) * half, 0.0, (side - 2).to_f32() + 0.999)
+        let ix = std.f32.floor(fx).to_u64()
+        let iy = std.f32.floor(fy).to_u64()
+        let tx = fx - ix.to_f32()
+        let ty = fy - iy.to_f32()
+        let at = iy * side + ix
+        let a = field[at]
+        let b = field[at + 1]
+        let c = field[at + side]
+        let d = field[at + side + 1]
+        let u = (a + (b - a) * tx) * (1.0 - ty) + (c + (d - c) * tx) * ty
+        let gx = ((b - a) * (1.0 - ty) + (d - c) * ty) / cell
+        let gy = ((c - a) * (1.0 - tx) + (d - b) * tx) / cell
+        // Walk downhill to the nearest still line, never faster than one short hop.
+        let slope = gx * gx + gy * gy + 0.4
+        let mx = -u * gx / slope
+        let my = -u * gy / slope
+        let len = (mx * mx + my * my).sqrt() + 0.000001
+        // Grains differ in weight. Light ones never settle, so they keep both colors on the plate.
+        let light = weight(i)
+        let hop = std.f32.min(len * 0.12, 0.0035) * (1.0 - 0.97 * light) / len
+        let h = noise(i.to_u32(), frame)
+        let shake = 0.0032 + light * 0.004 + (drive + light * 0.35) * (0.002 + 0.028 * u.abs())
+        let nx = x + mx * hop + signed16(h) * shake
+        let ny = y + my * hop + signed16(h >> 16) * shake
+        if push > 0.0 {
+            let ox = nx - px
+            let oy = ny - py
+            let od = (ox * ox + oy * oy).sqrt() + 0.0001
+            if od < push {
+                let far = (push - od) * 0.22 / od
+                nx += ox * far
+                ny += oy * far
+            }
+        }
+        let r = (nx * nx + ny * ny).sqrt()
+        if r > 0.978 {
+            nx = nx * 0.978 / r
+            ny = ny * 0.978 / r
+        }
+        let moved = ((nx - x) * (nx - x) + (ny - y) * (ny - y)).sqrt()
+        let hot = std.f32.clamp((moved - 0.002) * 110.0, 0.0, 1.0)
+        // Color shows where the plate swings, so the still lines stay bone.
+        let swing = std.f32.smoothstep(0.02, 0.08, u.abs())
+        let heat = std.f32.max(hot, 0.75) * swing
+        grains[g] = nx
+        grains[g + 1] = ny
+        grains[g + 2] = x
+        grains[g + 3] = y
+        grains[g + 4] = if u < 0.0 { -heat } else { heat }
+    }
+}
+
+/// Draws the grains on a square image of `0xAABBGGRR` pixels.
+/// `glow` holds four floats per pixel (still, red, blue, unused) and keeps a short trail.
+/// Still grains are bone. Moving grains are red on one side of the wave and ultramarine on the other.
+@export("seal_draw")
+pub fn seal_draw(grains: [f32], mut glow: [f32], mut px: [u32], size: u32, keep: f32, gain: f32) {
+    let side = size.to_u64()
+    let cells = side * side
+    if side < 4 || glow.len() < cells * 4 || px.len() < cells { return }
+    let half = side.to_f32() * 0.5
+    let edge = side.to_f32() - 1.0
+    for i in 0..grains.len() / STRIDE {
+        let g = i * STRIDE
+        let side_heat = grains[g + 4]
+        let heat = side_heat.abs()
+        let cool = 1.0 - heat
+        let still = cool * cool * gain
+        let lane: u64 = if side_heat < 0.0 { 2 } else { 1 }
+        // A moving grain also marks the middle of its hop.
+        let far = (grains[g + 2] - grains[g]).abs() + (grains[g + 3] - grains[g + 1]).abs()
+        let marks: u64 = if far > 0.006 { 2 } else { 1 }
+        for s in 0..marks {
+            let t = s.to_f32() * 0.5
+            let x = grains[g] + (grains[g + 2] - grains[g]) * t
+            let y = grains[g + 1] + (grains[g + 3] - grains[g + 1]) * t
+            let ix = std.f32.clamp((x + 1.0) * half, 0.0, edge).to_u64()
+            let iy = std.f32.clamp((y + 1.0) * half, 0.0, edge).to_u64()
+            let at = (iy * side + ix) * 4
+            glow[at] += still
+            glow[at + lane] += heat * gain * 2.2
+        }
+    }
+    let one = std.simd.f32x4.splat(1.0)
+    let fade = std.simd.f32x4.splat(keep)
+    for i in 0..cells {
+        let v = std.simd.f32x4.load_slice(glow, i * 4)
+        if std.simd.f32x4.reduce_add(v) < 0.004 {
+            px[i] = GROUND
+        } else {
+            let k = std.simd.f32x4.to_array(v / (one + v))
+            let s = k[0]
+            let r = k[1]
+            let b = k[2]
+            let red = std.f32.min(6.0 + 236.0 * s + 232.0 * r + 34.0 * b, 255.0).to_u32()
+            let green = std.f32.min(6.0 + 232.0 * s + 44.0 * r + 66.0 * b, 255.0).to_u32()
+            let blue = std.f32.min(5.0 + 222.0 * s + 36.0 * r + 226.0 * b, 255.0).to_u32()
+            px[i] = 0xff000000u32 | (blue << 16) | (green << 8) | red
+            std.simd.f32x4.store_slice(v * fade, mut glow, i * 4)
+        }
+    }
+}
+
+/// Reaches every export, so the linker keeps them all.
+@export("seal_root")
+pub fn root(go: u32) -> u32 {
+    if go != 0x5ea1 { return 0 }
+    let f: [f32; 1] = [0.0]
+    let p: [u32; 1] = [0]
+    let grains: [f32; 1] = [0.0]
+    seal_scatter(mut grains, 1)
+    seal_step(mut grains, f, 1, 0.0, 0, 0.0, 0.0, 0.0)
+    seal_draw(grains, mut f, mut p, 1, 0.0, 0.0)
+    seal_field([0u8], mut f, 1) + seal_tone(65).to_u32()
+}
+
+test "a word always makes the same wave, and another word does not" {
+    let a: Vec<f32> = []
+    for _ in 0..64 * 64u64 { a.push(0.0) }
+    let b = a.clone()
+    let c = a.clone()
+    let _ = seal_field(std.bytes.of_str("Blood"), mut a, 64)
+    let _ = seal_field(std.bytes.of_str("blood"), mut b, 64)
+    let _ = seal_field(std.bytes.of_str("rabbit"), mut c, 64)
+    assert a == b
+    assert a != c
+}
+
+test "the wave is a mirror image and stays inside its scale" {
+    let f: Vec<f32> = []
+    for _ in 0..64 * 64u64 { f.push(0.0) }
+    let sym = seal_field(std.bytes.of_str("sandman"), mut f, 64)
+    assert sym >= 5 && sym <= 11
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let u = f[y * 64 + x]
+            assert u.abs() <= 1.0001
+            assert (u - f[y * 64 + 63 - x]).abs() < 0.01
+        }
+    }
+}
+
+test "heavy grains gather on the still lines and stay on the plate" {
+    let f: Vec<f32> = []
+    for _ in 0..128 * 128u64 { f.push(0.0) }
+    let _ = seal_field(std.bytes.of_str("blood"), mut f, 128)
+    let g: Vec<f32> = []
+    for _ in 0..2000 * STRIDE { g.push(0.0) }
+    seal_scatter(mut g, 7)
+    let before = restlessness(g, f, 128)
+    for t in 0..300u32 { seal_step(mut g, f, 128, 0.0, t, 0.0, 0.0, 0.0) }
+    assert restlessness(g, f, 128) < before * 0.35
+    for i in 0..2000u64 {
+        let x = g[i * STRIDE]
+        let y = g[i * STRIDE + 1]
+        assert x * x + y * y <= 1.0
+    }
+}
+
+/// Mean height of the wave under the heavy grains.
+priv fn restlessness(grains: [f32], field: [f32], side: u64) -> f32 {
+    let sum: f32 = 0.0
+    let half = (side - 1).to_f32() * 0.5
+    let count = grains.len() / STRIDE
+    let heavy: f32 = 0.0
+    for i in 0..count {
+        if weight(i) > 0.0 { continue }
+        heavy += 1.0
+        let x = ((grains[i * STRIDE] + 1.0) * half).to_u64()
+        let y = ((grains[i * STRIDE + 1] + 1.0) * half).to_u64()
+        sum += field[y * side + x].abs()
+    }
+    sum / heavy
+}
