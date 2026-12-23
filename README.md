@@ -45,3 +45,7 @@ The sliders at the top right change the choir. Double-click a slider to reset it
 ## How it works
 
 [`main.blood`](main.blood) calculates the wave, moves the grains, draws the plate, breaks it and picks the chords, compiled to WebAssembly. [`page.html`](page.html) handles the keys, the sound and the window.
+
+## License
+
+[MIT](LICENSE)
