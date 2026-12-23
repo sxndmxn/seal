@@ -48,4 +48,6 @@ The sliders at the top right change the choir. Double-click a slider to reset it
 
 ## License
 
-[MIT](LICENSE)
+[PolyForm Noncommercial 1.0.0](LICENSE.md). You can use, change and share seal for any noncommercial purpose. Ask me before you use it commercially.
+
+Versions before 23 December 2026 use the MIT License.
