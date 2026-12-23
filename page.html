@@ -21,15 +21,13 @@
   #fx { position: absolute; right: 28px; top: 24px; padding: 12px; background: var(--ground); }
   #fx label { display: grid; grid-template-columns: 5ch 112px 3ch; column-gap: 12px; align-items: center; height: 24px; font-weight: 700; }
   #fx output { text-align: right; font-weight: 500; color: var(--quiet); font-variant-numeric: tabular-nums; }
-  /* A stave on its side: a line that ends in a ring. */
-  #fx input { appearance: none; width: 112px; height: 24px; margin: 0; cursor: ew-resize; outline: none; touch-action: none;
-    background: linear-gradient(var(--bone) 0 0) 0 50% / calc(var(--at) * 98px) 2px no-repeat, linear-gradient(#5c5b55 0 0) 100% 50% / calc((1 - var(--at)) * 98px) 2px no-repeat; }
-  #fx input::-webkit-slider-thumb { appearance: none; width: 14px; height: 14px; border: 2px solid var(--bone); border-radius: 50%; background: transparent; }
-  #fx input::-moz-range-thumb { box-sizing: border-box; width: 14px; height: 14px; border: 2px solid var(--bone); border-radius: 50%; background: transparent; }
-  #fx input:hover::-webkit-slider-thumb, #fx input:active::-webkit-slider-thumb { background: #e85339; }
-  #fx input:focus-visible::-webkit-slider-thumb { background: var(--bone); }
-  #fx input:hover::-moz-range-thumb, #fx input:active::-moz-range-thumb { background: #e85339; }
-  #fx input:focus-visible::-moz-range-thumb { background: var(--bone); }
+  /* The handle is a small break: three strips that each drop one step. */
+  #fx input { --ink: var(--bone); appearance: none; width: 112px; height: 24px; margin: 0; cursor: ew-resize; outline: none; touch-action: none;
+    --strips: linear-gradient(var(--ink) 0 0) 0 0 / 3px 12px no-repeat, linear-gradient(var(--ink) 0 0) 4px 3px / 3px 12px no-repeat, linear-gradient(var(--ink) 0 0) 8px 6px / 3px 12px no-repeat;
+    background: linear-gradient(var(--bone) 0 0) 0 50% / calc(var(--at) * 101px) 2px no-repeat, linear-gradient(#5c5b55 0 0) 100% 50% / calc((1 - var(--at)) * 101px) 2px no-repeat; }
+  #fx input:hover, #fx input:active, #fx input:focus-visible { --ink: #e85339; }
+  #fx input::-webkit-slider-thumb { appearance: none; width: 11px; height: 18px; background: var(--strips); }
+  #fx input::-moz-range-thumb { width: 11px; height: 18px; border: 0; border-radius: 0; background: var(--strips); }
   @media (max-width: 640px) { #fx { display: none; } }
   @media (max-height: 640px) { #tones { display: none; } }
   @media (max-aspect-ratio: 1/1) { #tones { display: none; } }
@@ -37,6 +35,7 @@
 <canvas id="plate" aria-label="A plate of grains that forms the seal of the typed word"></canvas>
 <p id="keys"><b>Type</b> a word<br><b>Drag</b> the grains<br><b>Enter</b> sing<br><b>Ctrl S</b> save wallpaper<br><b>Ctrl M</b> sound <span id="sound">on</span></p>
 <div id="fx">
+  <label>Tempo <input name="tempo" type="range"></label>
   <label>Choir <input name="choir" type="range"><output></output></label>
   <label>Vowel <input name="vowel" type="range"><output></output></label>
   <label>Space <input name="space" type="range"><output></output></label>
@@ -60,21 +59,23 @@ const alloc = (bytes) => {
 };
 const $ = (id) => document.getElementById(id);
 const canvas = $("plate"), ctx = canvas.getContext("2d", { alpha: false });
-const field = alloc(SIDE * SIDE * 4), grains = alloc(GRAINS * 20), text = alloc(64), strokes = alloc(64);
+const field = alloc(SIDE * SIDE * 4), grains = alloc(GRAINS * 24), text = alloc(64), strokes = alloc(64);
 let salt = 0, size = 0, tall = 0, glow = 0, px = 0, broken = 0, image, gain;
 let word = "", fresh = true, drive = 0, frame = 0, sound = true, audio, mix;
 const hand = { x: 0, y: 0, push: 0 };
 
 function fit() {
   const scale = devicePixelRatio, room = Math.min(innerWidth, innerHeight) * 0.96;
-  const next = Math.min(1240, Math.floor(room * scale));
-  canvas.style.width = `${room}px`;
-  canvas.style.height = `${room * TALL}px`;
+  const next = Math.min(1240, Math.max(4, Math.floor(room * scale / 4) * 4));
+  // One pixel of the plate is one pixel of the screen, until the plate reaches its largest size.
+  const wide = next < 1240 ? next / scale : room;
+  canvas.style.width = `${wide}px`;
+  canvas.style.height = `${wide * TALL}px`;
   if (next !== size) {
-    if (size) { e.blood_free(glow, size * size * 16); e.blood_free(px, size * size * 4); e.blood_free(broken, size * tall * 4); }
+    if (size) { e.blood_free(glow, size * size * 12); e.blood_free(px, size * size * 4); e.blood_free(broken, size * tall * 4); }
     size = canvas.width = next;
     tall = canvas.height = Math.round(size * TALL);
-    glow = alloc(size * size * 16);
+    glow = alloc(size * size * 12);
     px = alloc(size * size * 4);
     broken = alloc(size * tall * 4);
     gain = 0.95 * (size * size / 1e6);
@@ -141,6 +142,8 @@ const vowel = (v) => {
   const at = v * (VOWELS.length - 1), i = Math.min(Math.floor(at), VOWELS.length - 2), f = at - i;
   return VOWELS[i].slice(1).map((a, k) => a * (VOWELS[i + 1][k + 1] / a) ** f);
 };
+// Seconds from one chord to the next. The echo and the breaks keep the same time.
+const beat = (fx) => 1.8 * (0.22 / 1.8) ** fx.tempo;
 function choir(ctx, fx) {
   const make = (value) => { const g = ctx.createGain(); g.gain.value = value; return g; };
   const low = (hz) => { const f = ctx.createBiquadFilter(); f.frequency.value = hz; return f; };
@@ -165,7 +168,7 @@ function choir(ctx, fx) {
   gate.connect(out);
   // Echo.
   const send = make(0), delay = ctx.createDelay(2), again = make(0.5), dull = low(2200);
-  delay.delayTime.value = 0.46;
+  delay.delayTime.value = beat(fx) * 0.75;
   gate.connect(send).connect(delay).connect(dull).connect(again).connect(delay);
   dull.connect(out);
   // Space: seven seconds of noise that fades and turns darker.
@@ -199,17 +202,21 @@ function choir(ctx, fx) {
     turn(drift.offset, 3 + fx.drift * 32);
     turn(depth.gain, fx.broken * 0.5);
     turn(gate.gain, 1 - fx.broken * 0.5);
-    turn(chop.frequency, 3 + fx.broken * 9);
+    turn(delay.delayTime, beat(fx) * 0.75, 0.15);
+    let cuts = 2 ** (1 + Math.round(fx.broken * 2)) / beat(fx);
+    while (cuts > 16) cuts /= 2;
+    turn(chop.frequency, cuts);
   }
   set();
 
   // Three singers for each note, a soft octave above, and one struck tone at the start.
   function sing(notes, at, length) {
-    const rise = Math.min(0.45, length / 4), fall = 1.8, end = at + length + fall;
+    // Short notes also start and fade faster, so a fast word does not pile up.
+    const rise = Math.min(0.45, length / 4), late = Math.min(0.05, length / 20), fall = Math.max(0.3, Math.min(1.8, length * 1.6)), end = at + length + fall;
     notes.forEach((hz, n) => {
       const amp = make(0), veil = make(1), cloth = make(1), level = 0.1 / Math.sqrt(notes.length) * (n ? 1 : 1.3);
       amp.gain.setValueAtTime(0, at);
-      amp.gain.linearRampToValueAtTime(level, at + rise + n * 0.05);
+      amp.gain.linearRampToValueAtTime(level, at + rise + n * late);
       amp.gain.setTargetAtTime(0, at + length, fall / 8);
       // The veil fades a note early. The envelope stays as it is, so nothing clicks.
       amp.connect(veil).connect(throat);
@@ -237,7 +244,7 @@ function choir(ctx, fx) {
       bell.frequency.value = hz * 2;
       hit.gain.setValueAtTime(0, at);
       hit.gain.linearRampToValueAtTime(0.08, at + 0.01);
-      hit.gain.exponentialRampToValueAtTime(0.0001, at + 1.8);
+      hit.gain.exponentialRampToValueAtTime(0.0001, Math.min(at + 1.8, end));
       bell.connect(hit).connect(cloth).connect(struck);
       parts.push(bell);
       for (const p of parts) { p.start(at); p.stop(end); }
@@ -265,10 +272,10 @@ function choir(ctx, fx) {
   return { sing, set, hush, room, out: limit };
 }
 
-const START = { choir: 0.85, vowel: 0.45, space: 0.65, echo: 0.3, drift: 0.4, broken: 0.1 };
+const START = { tempo: 0.45, choir: 0.85, vowel: 0.45, space: 0.65, echo: 0.3, drift: 0.4, broken: 0.1 };
 const fx = { ...START };
 try { for (const [k, v] of Object.entries(JSON.parse(localStorage.getItem("seal-fx")) ?? {})) if (k in fx && v >= 0 && v <= 1) fx[k] = v; } catch { /* Without saved values, the sliders start at the usual places. */ }
-let song = [], singing = false;
+let song = 0, singing = false;
 
 // The choir is ready before the first key, but the browser keeps it silent until then.
 audio = new AudioContext();
@@ -290,24 +297,27 @@ function touch(key) {
 function singWord() {
   stopSong();
   drive = 1;
-  const chords = [...word].map(chord);
-  if (!chords.some((c) => c.length) || !voice()) return;
+  const chords = [...word].map(chord), end = chords.findLastIndex((c) => c.length);
+  if (end < 0 || !voice()) return;
   mix.hush();
   singing = true;
-  const end = chords.findLastIndex((c) => c.length);
-  const from = audio.currentTime + 0.05, beat = 0.72;
-  chords.forEach((notes, i) => {
-    if (!notes.length) return;
-    const last = i === end;
-    mix.sing(notes, from + i * beat, last ? 5 : beat * 1.5);
-    if (i) song.push(setTimeout(() => { drive = Math.max(drive, 0.7); }, i * beat * 1000));
-  });
+  // Each step reads the tempo again, so the slider also works during a song.
+  // The audio clock sets the time, and the timer only wakes up a little early.
+  // After a short delay, the next chord returns to the beat.
+  const step = (i, planned) => {
+    const time = beat(fx), at = Math.max(planned, audio.currentTime + 0.01), next = (at - planned < time ? planned : at) + time;
+    if (chords[i].length) {
+      mix.sing(chords[i], at, i === end ? 5 : time * 1.5);
+      drive = Math.max(drive, 0.7);
+    }
+    if (i < end) song = setTimeout(step, (next - audio.currentTime - 0.06) * 1000, i + 1, next);
+  };
+  step(0, audio.currentTime + 0.06);
 }
 function stopSong() {
   if (!singing) return;
   singing = false;
-  song.forEach(clearTimeout);
-  song = [];
+  clearTimeout(song);
   mix?.hush();
 }
 
@@ -315,6 +325,7 @@ for (const input of document.querySelectorAll("#fx input")) {
   const name = input.name, read = input.nextElementSibling;
   const show = () => {
     input.style.setProperty("--at", fx[name]);
+    if (!read) return;
     read.textContent = name === "vowel" ? VOWELS[Math.round(fx.vowel * 4)][0] : Math.round(fx[name] * 100);
     input.setAttribute("aria-valuetext", read.textContent);
   };
@@ -395,7 +406,7 @@ addEventListener("resize", fit);
 function tick() {
   drive *= 0.978;
   const breath = 0.07 + 0.05 * Math.sin(frame / 110);
-  e.seal_step(grains, GRAINS * 5, field, SIDE * SIDE, SIDE, Math.max(drive, breath), frame++, hand.x, hand.y, hand.push);
+  e.seal_step(grains, GRAINS * 6, field, SIDE * SIDE, SIDE, Math.max(drive, breath), frame++, hand.x, hand.y, hand.push);
 }
 let last = performance.now();
 function loop(now) {
@@ -403,7 +414,7 @@ function loop(now) {
   if (now - last < STEP - 1) return;
   last = Math.max(last + STEP, now - STEP);
   tick();
-  e.seal_draw(grains, GRAINS * 5, glow, size * size * 4, px, size * size, size, 0.74, gain);
+  e.seal_draw(grains, GRAINS * 6, glow, size * size * 3, px, size * size, size, 0.74, gain);
   show(calm.matches ? 0 : 1);
 }
 // Puts the plate on the screen. Only a loose plate has the short breaks.
@@ -415,7 +426,7 @@ function show(loose) {
 }
 
 fit();
-e.seal_scatter(grains, GRAINS * 5, 1);
+e.seal_scatter(grains, GRAINS * 6, 1);
 fromAddress();
 addEventListener("hashchange", fromAddress);
 document.fonts.ready.then(label);

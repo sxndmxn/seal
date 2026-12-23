@@ -34,6 +34,7 @@ The sliders at the top right change the choir. Double-click a slider to reset it
 
 | Slider | Effect |
 |---|---|
+| Tempo | Speed of the word, the echo and the breaks |
 | Choir | From struck tones to voices |
 | Vowel | oo, oh, ah, eh, ee |
 | Space | Reverb |
