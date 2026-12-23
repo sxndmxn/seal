@@ -142,8 +142,13 @@ const vowel = (v) => {
   const at = v * (VOWELS.length - 1), i = Math.min(Math.floor(at), VOWELS.length - 2), f = at - i;
   return VOWELS[i].slice(1).map((a, k) => a * (VOWELS[i + 1][k + 1] / a) ** f);
 };
-// Seconds from one chord to the next. The echo and the breaks keep the same time.
-const beat = (fx) => 1.8 * (0.22 / 1.8) ** fx.tempo;
+// Seconds from one chord to the next. The middle of the slider is musical.
+// The ends run away to 10^-24 and 10^31 beats per minute.
+const HOME = 0.45, PACE = Math.log10(60 / 0.72);
+const beat = (fx) => {
+  const off = fx.tempo - HOME, side = off < 0 ? -HOME : 1 - HOME, far = off < 0 ? -24 : 31;
+  return 60 / 10 ** (PACE + 2 * off + (far - PACE - 2 * side) * (off / side) ** 5);
+};
 function choir(ctx, fx) {
   const make = (value) => { const g = ctx.createGain(); g.gain.value = value; return g; };
   const low = (hz) => { const f = ctx.createBiquadFilter(); f.frequency.value = hz; return f; };
@@ -168,7 +173,9 @@ function choir(ctx, fx) {
   gate.connect(out);
   // Echo.
   const send = make(0), delay = ctx.createDelay(2), again = make(0.5), dull = low(2200);
-  delay.delayTime.value = beat(fx) * 0.75;
+  // The echo follows the beat as far as it can. A very short echo rings like metal.
+  const lag = () => Math.min(Math.max(beat(fx) * 0.75, 0.003), 2);
+  delay.delayTime.value = lag();
   gate.connect(send).connect(delay).connect(dull).connect(again).connect(delay);
   dull.connect(out);
   // Space: seven seconds of noise that fades and turns darker.
@@ -202,19 +209,19 @@ function choir(ctx, fx) {
     turn(drift.offset, 3 + fx.drift * 32);
     turn(depth.gain, fx.broken * 0.5);
     turn(gate.gain, 1 - fx.broken * 0.5);
-    turn(delay.delayTime, beat(fx) * 0.75, 0.15);
+    turn(delay.delayTime, lag(), 0.15);
     let cuts = 2 ** (1 + Math.round(fx.broken * 2)) / beat(fx);
     while (cuts > 16) cuts /= 2;
-    turn(chop.frequency, cuts);
+    turn(chop.frequency, Math.max(cuts, 0.5));
   }
   set();
 
   // Three singers for each note, a soft octave above, and one struck tone at the start.
-  function sing(notes, at, length) {
+  function sing(notes, at, length, loud = 1) {
     // Short notes also start and fade faster, so a fast word does not pile up.
     const rise = Math.min(0.45, length / 4), late = Math.min(0.05, length / 20), fall = Math.max(0.3, Math.min(1.8, length * 1.6)), end = at + length + fall;
     notes.forEach((hz, n) => {
-      const amp = make(0), veil = make(1), cloth = make(1), level = 0.1 / Math.sqrt(notes.length) * (n ? 1 : 1.3);
+      const amp = make(0), veil = make(1), cloth = make(1), level = loud * 0.1 / Math.sqrt(notes.length) * (n ? 1 : 1.3);
       amp.gain.setValueAtTime(0, at);
       amp.gain.linearRampToValueAtTime(level, at + rise + n * late);
       amp.gain.setTargetAtTime(0, at + length, fall / 8);
@@ -233,7 +240,7 @@ function choir(ctx, fx) {
         pan.pan.value = side * 0.7;
         osc.connect(pan).connect(amp);
         // A broken voice drops or rises one octave for a moment.
-        for (let t = at + 0.3; t < at + length; t += 0.24) if (Math.random() < fx.broken * 0.22) {
+        for (let t = at + 0.3; t < at + Math.min(length, 60); t += 0.24) if (Math.random() < fx.broken * 0.22) {
           osc.detune.setValueAtTime(Math.random() < 0.5 ? -1200 : 1200, t);
           osc.detune.setValueAtTime(0, t + 0.12);
         }
@@ -243,7 +250,7 @@ function choir(ctx, fx) {
       const bell = ctx.createOscillator(), hit = make(0);
       bell.frequency.value = hz * 2;
       hit.gain.setValueAtTime(0, at);
-      hit.gain.linearRampToValueAtTime(0.08, at + 0.01);
+      hit.gain.linearRampToValueAtTime(0.08 * loud, at + 0.01);
       hit.gain.exponentialRampToValueAtTime(0.0001, Math.min(at + 1.8, end));
       bell.connect(hit).connect(cloth).connect(struck);
       parts.push(bell);
@@ -269,13 +276,19 @@ function choir(ctx, fx) {
     held = held.filter((h) => h.end > ctx.currentTime);
     if (held.length > 15) fade(held.splice(0, held.length - 15));
   }
-  return { sing, set, hush, room, out: limit };
+  // Ends the chords that would sound long after a new one starts.
+  function cut() {
+    const late = ctx.currentTime + 3;
+    fade(held.filter((h) => h.end > late));
+    held = held.filter((h) => h.end <= late);
+  }
+  return { sing, set, hush, room, cut, out: limit };
 }
 
-const START = { tempo: 0.45, choir: 0.85, vowel: 0.45, space: 0.65, echo: 0.3, drift: 0.4, broken: 0.1 };
+const START = { tempo: HOME, choir: 0.85, vowel: 0.45, space: 0.65, echo: 0.3, drift: 0.4, broken: 0.1 };
 const fx = { ...START };
 try { for (const [k, v] of Object.entries(JSON.parse(localStorage.getItem("seal-fx")) ?? {})) if (k in fx && v >= 0 && v <= 1) fx[k] = v; } catch { /* Without saved values, the sliders start at the usual places. */ }
-let song = 0, singing = false;
+let song = null, timer = 0;
 
 // The choir is ready before the first key, but the browser keeps it silent until then.
 audio = new AudioContext();
@@ -300,24 +313,47 @@ function singWord() {
   const chords = [...word].map(chord), end = chords.findLastIndex((c) => c.length);
   if (end < 0 || !voice()) return;
   mix.hush();
-  singing = true;
-  // Each step reads the tempo again, so the slider also works during a song.
-  // The audio clock sets the time, and the timer only wakes up a little early.
-  // After a short delay, the next chord returns to the beat.
-  const step = (i, planned) => {
-    const time = beat(fx), at = Math.max(planned, audio.currentTime + 0.01), next = (at - planned < time ? planned : at) + time;
-    if (chords[i].length) {
-      mix.sing(chords[i], at, i === end ? 5 : time * 1.5);
+  song = { chords, end, next: 0, due: audio.currentTime + 0.06, last: 0, until: Infinity };
+  pace();
+}
+// Sings every chord that is due, then sleeps until the next one. A new tempo calls it again.
+// The audio clock sets the time, and the timer only wakes up a little early.
+function pace() {
+  clearTimeout(timer);
+  if (!song || song.next > song.end) return;
+  const time = beat(fx), now = audio.currentTime, { chords, end } = song;
+  if (song.next) song.due = song.last + time;
+  // Nobody can hear chords this fast one by one, so the whole word sounds as one chord.
+  const fused = time * end < 0.25 && end > 0, seen = new Set();
+  const loud = fused ? 1 / Math.sqrt(new Set(chords.map(String)).size) : 1;
+  if (song.due < now + 0.06) mix.cut();
+  while (song.next <= end && song.due < now + 0.06) {
+    const notes = chords[song.next], at = Math.max(song.due, now + 0.01), length = fused || song.next === end ? 5 : Math.min(time * 1.5, 1e9);
+    if (notes.length && !(fused && seen.has(String(notes)))) {
+      mix.sing(notes, at, length, loud);
       drive = Math.max(drive, 0.7);
+      song.held = notes;
+      song.until = at + length;
     }
-    if (i < end) song = setTimeout(step, (next - audio.currentTime - 0.06) * 1000, i + 1, next);
-  };
-  step(0, audio.currentTime + 0.06);
+    seen.add(String(notes));
+    // After a short delay, the next chord returns to the beat.
+    song.last = at - song.due < time ? song.due : at;
+    song.due = song.last + time;
+    song.next++;
+  }
+  if (song.next > end) return;
+  // The tempo became slower, so the last chord sounds again and holds until the next one.
+  if (song.until < now + 0.06) {
+    const length = Math.min(song.due - now + time * 0.5, 1e9);
+    mix.sing(song.held, now + 0.01, length);
+    song.until = now + length;
+  }
+  timer = setTimeout(pace, Math.min(Math.max(Math.min(song.due, song.until) - now - 0.05, 0.01), 60) * 1000);
 }
 function stopSong() {
-  if (!singing) return;
-  singing = false;
-  clearTimeout(song);
+  if (!song) return;
+  song = null;
+  clearTimeout(timer);
   mix?.hush();
 }
 
@@ -334,6 +370,7 @@ for (const input of document.querySelectorAll("#fx input")) {
     input.value = v * 100;
     show();
     mix?.set();
+    if (name === "tempo") pace();
     try { localStorage.setItem("seal-fx", JSON.stringify(fx)); } catch { /* The page works without saved values. */ }
   };
   input.value = fx[name] * 100;
