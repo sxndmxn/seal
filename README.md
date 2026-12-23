@@ -2,7 +2,7 @@
 
 # seal
 
-Type a word. Each letter plays a tone, and a vibrating plate shakes 160,000 grains into the seal of that word.
+Type a word. Each letter sings a chord, and a vibrating plate shakes 160,000 grains into the seal of that word.
 
 ![Eight words and their seals: sxndmxn, blood, rabbit, ichor, sigil, wolf, saint and dog](art/words.jpg)
 
@@ -26,10 +26,21 @@ just open rabbit
 |---|---|
 | Letters, digits, space | Change the word |
 | Drag | Push the grains |
-| Enter | Shake the plate |
+| Enter | Sing the word, one chord for each letter |
 | Ctrl S | Save a wallpaper at your screen size |
 | Ctrl M | Turn the sound on or off |
 
+The sliders at the top right change the choir. Double-click a slider to reset it.
+
+| Slider | Effect |
+|---|---|
+| Choir | From struck tones to voices |
+| Vowel | oo, oh, ah, eh, ee |
+| Space | Reverb |
+| Echo | Repeats |
+| Drift | Voices move apart in pitch |
+| Break | Cuts the voices in steps and throws some up or down an octave |
+
 ## How it works
 
-[`main.blood`](main.blood) calculates the wave, moves the grains, draws the plate and breaks it, compiled to WebAssembly. [`page.html`](page.html) handles the keys, the sound and the window.
+[`main.blood`](main.blood) calculates the wave, moves the grains, draws the plate, breaks it and picks the chords, compiled to WebAssembly. [`page.html`](page.html) handles the keys, the sound and the window.

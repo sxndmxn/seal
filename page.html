@@ -18,10 +18,32 @@
   #tones svg { width: 16px; height: 24px; fill: none; stroke: var(--bone); stroke-width: 1.5; }
   #keys { position: absolute; left: 40px; top: 36px; color: var(--quiet); }
   #keys b { color: var(--bone); font-weight: 700; }
+  #fx { position: absolute; right: 28px; top: 24px; padding: 12px; background: var(--ground); }
+  #fx label { display: grid; grid-template-columns: 5ch 112px 3ch; column-gap: 12px; align-items: center; height: 24px; font-weight: 700; }
+  #fx output { text-align: right; font-weight: 500; color: var(--quiet); font-variant-numeric: tabular-nums; }
+  /* A stave on its side: a line that ends in a ring. */
+  #fx input { appearance: none; width: 112px; height: 24px; margin: 0; cursor: ew-resize; outline: none; touch-action: none;
+    background: linear-gradient(var(--bone) 0 0) 0 50% / calc(var(--at) * 98px) 2px no-repeat, linear-gradient(#5c5b55 0 0) 100% 50% / calc((1 - var(--at)) * 98px) 2px no-repeat; }
+  #fx input::-webkit-slider-thumb { appearance: none; width: 14px; height: 14px; border: 2px solid var(--bone); border-radius: 50%; background: transparent; }
+  #fx input::-moz-range-thumb { box-sizing: border-box; width: 14px; height: 14px; border: 2px solid var(--bone); border-radius: 50%; background: transparent; }
+  #fx input:hover::-webkit-slider-thumb, #fx input:active::-webkit-slider-thumb { background: #e85339; }
+  #fx input:focus-visible::-webkit-slider-thumb { background: var(--bone); }
+  #fx input:hover::-moz-range-thumb, #fx input:active::-moz-range-thumb { background: #e85339; }
+  #fx input:focus-visible::-moz-range-thumb { background: var(--bone); }
+  @media (max-width: 640px) { #fx { display: none; } }
+  @media (max-height: 640px) { #tones { display: none; } }
   @media (max-aspect-ratio: 1/1) { #tones { display: none; } }
 </style>
 <canvas id="plate" aria-label="A plate of grains that forms the seal of the typed word"></canvas>
-<p id="keys"><b>Type</b> a word<br><b>Drag</b> the grains<br><b>Enter</b> shake<br><b>Ctrl S</b> save wallpaper<br><b>Ctrl M</b> sound <span id="sound">on</span></p>
+<p id="keys"><b>Type</b> a word<br><b>Drag</b> the grains<br><b>Enter</b> sing<br><b>Ctrl S</b> save wallpaper<br><b>Ctrl M</b> sound <span id="sound">on</span></p>
+<div id="fx">
+  <label>Choir <input name="choir" type="range"><output></output></label>
+  <label>Vowel <input name="vowel" type="range"><output></output></label>
+  <label>Space <input name="space" type="range"><output></output></label>
+  <label>Echo <input name="echo" type="range"><output></output></label>
+  <label>Drift <input name="drift" type="range"><output></output></label>
+  <label>Break <input name="broken" type="range"><output></output></label>
+</div>
 <output id="word" aria-live="polite"></output>
 <div id="tones"></div>
 <script type="module">
@@ -76,8 +98,14 @@ function label() {
   el.style.setProperty("--drop", `${cut.drop}em`);
   el.style.fontSize = "200px";
   el.style.fontSize = `${Math.min(240, 200 * width / Math.max(el.scrollWidth, 1))}px`;
-  $("tones").innerHTML = [...word].map((c) => [c, e.seal_tone(c.charCodeAt(0))]).filter(([, hz]) => hz)
+  $("tones").innerHTML = [...word].map((c) => [c, chord(c)[0]]).filter(([, hz]) => hz)
     .map(([c, hz]) => `${sign(c)}<b>${c}</b><span>${hz.toFixed(0)} Hz</span>`).join("");
+}
+
+// The five notes of a letter, in hertz. The first one is the lowest.
+function chord(c) {
+  const n = e.seal_chord(c.charCodeAt(0), strokes, 16);
+  return [...new Float32Array(e.memory.buffer, strokes, n)];
 }
 
 // The sign that the plate writes for a letter.
@@ -89,6 +117,7 @@ function sign(c) {
 }
 
 function strike(next) {
+  stopSong();
   word = next;
   const bytes = new TextEncoder().encode(word);
   new Uint8Array(e.memory.buffer, text, 64).set(bytes);
@@ -106,28 +135,200 @@ function fromAddress() {
   fresh = true;
 }
 
-function play(letters, length) {
-  if (!sound) return;
-  if (!audio) {
-    audio = new AudioContext();
-    mix = audio.createDynamicsCompressor();
-    mix.connect(audio.destination);
-  }
-  const now = audio.currentTime;
-  for (const c of letters) {
-    const hz = e.seal_tone(c.charCodeAt(0));
-    if (!hz) continue;
-    for (const [ratio, level] of [[1, 0.06], [2.01, 0.018], [0.5, 0.04]]) {
-      const osc = audio.createOscillator(), amp = audio.createGain();
-      osc.frequency.value = hz * ratio;
-      amp.gain.setValueAtTime(0, now);
-      amp.gain.linearRampToValueAtTime(level / Math.sqrt(letters.length), now + 0.015);
-      amp.gain.exponentialRampToValueAtTime(0.0001, now + length);
-      osc.connect(amp).connect(mix);
-      osc.start(now);
-      osc.stop(now + length);
+// The choir. Saw waves pass through the resonances of a mouth, then through the effects.
+const VOWELS = [["oo", 320, 700, 2600, 0.25, 0.04], ["oh", 430, 820, 2700, 0.4, 0.06], ["ah", 780, 1180, 2850, 0.6, 0.12], ["eh", 520, 1750, 2600, 0.45, 0.2], ["ee", 310, 2150, 2950, 0.3, 0.25]];
+const vowel = (v) => {
+  const at = v * (VOWELS.length - 1), i = Math.min(Math.floor(at), VOWELS.length - 2), f = at - i;
+  return VOWELS[i].slice(1).map((a, k) => a * (VOWELS[i + 1][k + 1] / a) ** f);
+};
+function choir(ctx, fx) {
+  const make = (value) => { const g = ctx.createGain(); g.gain.value = value; return g; };
+  const low = (hz) => { const f = ctx.createBiquadFilter(); f.frequency.value = hz; return f; };
+  const out = make(1), limit = ctx.createDynamicsCompressor();
+  limit.threshold.value = -14; limit.ratio.value = 8; limit.attack.value = 0.004; limit.release.value = 0.3;
+  out.connect(limit).connect(ctx.destination);
+  // Mouth: three resonances and a little of the plain low voice.
+  const throat = make(1), sung = make(0), struck = make(0), body = low(420), chest = make(0.22);
+  throat.connect(body).connect(chest).connect(sung);
+  const mouth = [7, 9, 10].map((q) => {
+    const band = ctx.createBiquadFilter(), g = make(0);
+    band.type = "bandpass"; band.Q.value = q;
+    throat.connect(band).connect(g).connect(sung);
+    return { band, g };
+  });
+  // Break: a gate that cuts the voice in clean steps. The filter removes the clicks.
+  const gate = make(1), chop = ctx.createOscillator(), depth = make(0), soft = low(90);
+  chop.type = "square";
+  chop.connect(depth).connect(soft).connect(gate.gain);
+  chop.start();
+  sung.connect(gate); struck.connect(gate);
+  gate.connect(out);
+  // Echo.
+  const send = make(0), delay = ctx.createDelay(2), again = make(0.5), dull = low(2200);
+  delay.delayTime.value = 0.46;
+  gate.connect(send).connect(delay).connect(dull).connect(again).connect(delay);
+  dull.connect(out);
+  // Space: seven seconds of noise that fades and turns darker.
+  const hall = ctx.createConvolver(), wet = make(0), rate = ctx.sampleRate;
+  const tail = ctx.createBuffer(2, rate * 7, rate);
+  for (let c = 0; c < 2; c++) {
+    const d = tail.getChannelData(c);
+    let last = 0;
+    for (let i = 0; i < d.length; i++) {
+      const t = i / rate, keep = 0.35 + 0.6 * Math.min(t / 3, 1);
+      last = last * keep + (Math.random() * 2 - 1) * (1 - keep);
+      d[i] = last * Math.exp(-t * 0.95) * Math.min(t / 0.03, 1);
     }
   }
+  hall.buffer = tail;
+  gate.connect(hall); dull.connect(hall);
+  hall.connect(wet).connect(out);
+  const drift = ctx.createConstantSource();
+  drift.start();
+
+  const turn = (param, value, time = 0.04) => param.setTargetAtTime(value, ctx.currentTime, time);
+  function set() {
+    const m = vowel(fx.vowel);
+    mouth.forEach(({ band, g }, i) => { turn(band.frequency, m[i]); turn(g.gain, i ? m[i + 2] * 2.2 : 1.5); });
+    turn(sung.gain, fx.choir * 1.5);
+    turn(struck.gain, 1 - fx.choir * 0.75);
+    turn(wet.gain, fx.space * 1.6);
+    turn(out.gain, sound ? 1 - fx.space * 0.2 : 0);
+    turn(send.gain, fx.echo * 0.8);
+    turn(again.gain, 0.2 + fx.echo * 0.55);
+    turn(drift.offset, 3 + fx.drift * 32);
+    turn(depth.gain, fx.broken * 0.5);
+    turn(gate.gain, 1 - fx.broken * 0.5);
+    turn(chop.frequency, 3 + fx.broken * 9);
+  }
+  set();
+
+  // Three singers for each note, a soft octave above, and one struck tone at the start.
+  function sing(notes, at, length) {
+    const rise = Math.min(0.45, length / 4), fall = 1.8, end = at + length + fall;
+    notes.forEach((hz, n) => {
+      const amp = make(0), veil = make(1), cloth = make(1), level = 0.1 / Math.sqrt(notes.length) * (n ? 1 : 1.3);
+      amp.gain.setValueAtTime(0, at);
+      amp.gain.linearRampToValueAtTime(level, at + rise + n * 0.05);
+      amp.gain.setTargetAtTime(0, at + length, fall / 8);
+      // The veil fades a note early. The envelope stays as it is, so nothing clicks.
+      amp.connect(veil).connect(throat);
+      const sway = ctx.createOscillator(), wide = make(6);
+      sway.frequency.value = 4.6 + Math.random();
+      sway.connect(wide);
+      const parts = [sway];
+      for (const [side, ratio, kind] of [[-1, 1, "sawtooth"], [0.15, 1, "sawtooth"], [1, 1, "sawtooth"], [0.5, 2, "sine"]]) {
+        const osc = ctx.createOscillator(), off = make(side), pan = ctx.createStereoPanner();
+        osc.type = kind;
+        osc.frequency.value = hz * ratio;
+        drift.connect(off).connect(osc.detune);
+        wide.connect(osc.detune);
+        pan.pan.value = side * 0.7;
+        osc.connect(pan).connect(amp);
+        // A broken voice drops or rises one octave for a moment.
+        for (let t = at + 0.3; t < at + length; t += 0.24) if (Math.random() < fx.broken * 0.22) {
+          osc.detune.setValueAtTime(Math.random() < 0.5 ? -1200 : 1200, t);
+          osc.detune.setValueAtTime(0, t + 0.12);
+        }
+        parts.push(osc);
+        osc.onended = () => { drift.disconnect(off); osc.disconnect(); pan.disconnect(); };
+      }
+      const bell = ctx.createOscillator(), hit = make(0);
+      bell.frequency.value = hz * 2;
+      hit.gain.setValueAtTime(0, at);
+      hit.gain.linearRampToValueAtTime(0.08, at + 0.01);
+      hit.gain.exponentialRampToValueAtTime(0.0001, at + 1.8);
+      bell.connect(hit).connect(cloth).connect(struck);
+      parts.push(bell);
+      for (const p of parts) { p.start(at); p.stop(end); }
+      sway.onended = () => { sway.disconnect(); wide.disconnect(); amp.disconnect(); veil.disconnect(); bell.disconnect(); hit.disconnect(); cloth.disconnect(); };
+      held.push({ veils: [veil, cloth], parts, end });
+    });
+  }
+  let held = [];
+  function fade(notes) {
+    for (const { veils, parts } of notes) {
+      for (const v of veils) turn(v.gain, 0, 0.12);
+      for (const p of parts) p.stop(ctx.currentTime + 1);
+    }
+  }
+  // Fades the chords that still sound, so a new word starts clean.
+  function hush() {
+    fade(held);
+    held = [];
+  }
+  // At most three older chords stay under a new one.
+  function room() {
+    held = held.filter((h) => h.end > ctx.currentTime);
+    if (held.length > 15) fade(held.splice(0, held.length - 15));
+  }
+  return { sing, set, hush, room, out: limit };
+}
+
+const START = { choir: 0.85, vowel: 0.45, space: 0.65, echo: 0.3, drift: 0.4, broken: 0.1 };
+const fx = { ...START };
+try { for (const [k, v] of Object.entries(JSON.parse(localStorage.getItem("seal-fx")) ?? {})) if (k in fx && v >= 0 && v <= 1) fx[k] = v; } catch { /* Without saved values, the sliders start at the usual places. */ }
+let song = [], singing = false;
+
+// The choir is ready before the first key, but the browser keeps it silent until then.
+audio = new AudioContext();
+mix = choir(audio, fx);
+function voice() {
+  if (!sound) return false;
+  if (audio.state === "suspended") audio.resume();
+  return true;
+}
+
+function touch(key) {
+  const notes = chord(key);
+  if (!notes.length || !voice()) return;
+  mix.room();
+  mix.sing(notes, audio.currentTime + 0.01, 2.6);
+}
+
+// Sings the word, one chord for each letter. The plate shakes with each chord.
+function singWord() {
+  stopSong();
+  drive = 1;
+  const chords = [...word].map(chord);
+  if (!chords.some((c) => c.length) || !voice()) return;
+  mix.hush();
+  singing = true;
+  const end = chords.findLastIndex((c) => c.length);
+  const from = audio.currentTime + 0.05, beat = 0.72;
+  chords.forEach((notes, i) => {
+    if (!notes.length) return;
+    const last = i === end;
+    mix.sing(notes, from + i * beat, last ? 5 : beat * 1.5);
+    if (i) song.push(setTimeout(() => { drive = Math.max(drive, 0.7); }, i * beat * 1000));
+  });
+}
+function stopSong() {
+  if (!singing) return;
+  singing = false;
+  song.forEach(clearTimeout);
+  song = [];
+  mix?.hush();
+}
+
+for (const input of document.querySelectorAll("#fx input")) {
+  const name = input.name, read = input.nextElementSibling;
+  const show = () => {
+    input.style.setProperty("--at", fx[name]);
+    read.textContent = name === "vowel" ? VOWELS[Math.round(fx.vowel * 4)][0] : Math.round(fx[name] * 100);
+    input.setAttribute("aria-valuetext", read.textContent);
+  };
+  const put = (v) => {
+    fx[name] = v;
+    input.value = v * 100;
+    show();
+    mix?.set();
+    try { localStorage.setItem("seal-fx", JSON.stringify(fx)); } catch { /* The page works without saved values. */ }
+  };
+  input.value = fx[name] * 100;
+  show();
+  input.addEventListener("input", () => put(input.value / 100));
+  input.addEventListener("dblclick", () => put(START[name]));
 }
 
 function save() {
@@ -168,17 +369,17 @@ addEventListener("keydown", (ev) => {
   const key = ev.key.toLowerCase();
   if (ev.ctrlKey || ev.metaKey) {
     if (key === "s") { ev.preventDefault(); save(); }
-    if (key === "m") { ev.preventDefault(); sound = !sound; $("sound").textContent = sound ? "on" : "off"; }
+    if (key === "m") { ev.preventDefault(); sound = !sound; $("sound").textContent = sound ? "on" : "off"; if (!sound) { stopSong(); mix?.hush(); } mix?.set(); }
     return;
   }
   if (ev.repeat && key !== "backspace") return;
-  if (ev.key === "Enter") { drive = 1; play(word, 2.4); }
+  if (ev.key === "Enter") singWord();
   else if (ev.key === "Backspace") { ev.preventDefault(); fresh = false; strike(word.slice(0, -1)); }
   else if (/^[a-z0-9 ]$/.test(key)) {
     ev.preventDefault();
     const base = fresh ? "" : word;
     fresh = false;
-    if (base.length < LIMIT) { strike(base + key); play(key, 1.6); }
+    if (base.length < LIMIT) { strike(base + key); touch(key); }
   }
 });
 const reach = (ev) => {
