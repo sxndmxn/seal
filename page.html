@@ -65,8 +65,8 @@ let word = "", fresh = true, drive = 0, frame = 0, sound = true, audio, mix;
 const hand = { x: 0, y: 0, push: 0 };
 
 function fit() {
-  const scale = devicePixelRatio, room = Math.min(innerWidth, innerHeight) * 0.96;
-  const next = Math.min(1240, Math.max(4, Math.floor(room * scale / 4) * 4));
+  const scale = devicePixelRatio, room = Math.min(innerWidth, innerHeight / TALL) * 0.96;
+  const next = Math.min(1240, Math.max(64, Math.floor(room * scale / 4) * 4));
   // One pixel of the plate is one pixel of the screen, until the plate reaches its largest size.
   const wide = next < 1240 ? next / scale : room;
   canvas.style.width = `${wide}px`;
@@ -166,6 +166,7 @@ function choir(ctx, fx) {
   });
   // Break: a gate that cuts the voice in clean steps. The filter removes the clicks.
   const gate = make(1), chop = ctx.createOscillator(), depth = make(0), soft = low(90);
+  soft.Q.value = 0.5;
   chop.type = "square";
   chop.connect(depth).connect(soft).connect(gate.gain);
   chop.start();
@@ -382,7 +383,7 @@ for (const input of document.querySelectorAll("#fx input")) {
 function save() {
   const out = document.createElement("canvas");
   out.width = Math.max(size, Math.round(screen.width * devicePixelRatio));
-  out.height = Math.max(size, Math.round(screen.height * devicePixelRatio));
+  out.height = Math.max(tall, Math.round(screen.height * devicePixelRatio));
   const c = out.getContext("2d");
   c.fillStyle = "#060605";
   c.fillRect(0, 0, out.width, out.height);

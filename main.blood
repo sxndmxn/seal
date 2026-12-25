@@ -20,6 +20,10 @@ pub const WAVE: f32 = 0.64
 pub const RIM: f32 = 0.975
 /// How fast a drawn line rises on both sides.
 const STEEP: f32 = 13.0
+/// Poisson's ratio for a free-edge circular Chladni plate (brass/steel).
+const POISSON: f32 = 0.3
+/// Number of radial Kirchhoff eigenmodes per angular order (m = 2..12).
+const MODES: u64 = 11
 /// The wallpaper black, #060605.
 const GROUND: u32 = 0xff050606
 
@@ -36,10 +40,6 @@ fn mix(x: u32) -> u32 {
 @overflow(wrap)
 @inline
 fn noise(i: u32, salt: u32) -> u32 { mix(i * 0x9e3779b9u32 + salt * 0x85ebca6bu32) }
-
-/// A signed fraction in -1..1 from sixteen bits.
-@inline
-fn signed16(bits: u32) -> f32 { (bits & 0xffffu32).to_f32() / 32767.5 - 1.0 }
 
 /// The letters and digits of a word as 0..35. Other bytes are silent.
 fn letters(text: [u8]) -> Vec<u32> {
@@ -69,9 +69,69 @@ fn bessel(n: f32, x: f32) -> f32 {
     sum / STEPS.to_f32()
 }
 
-/// Rings between the centre and the rim for one letter.
-@inline
-fn rings(l: u32, at: u64) -> f32 { 3.6 + (l % 9).to_f32() * 0.62 + (at % 3).to_f32() * 0.5 }
+/// Modified Bessel ratio I_{n+1}(x) / I_n(x) via Gauss's continued fraction (overflow-free).
+fn i_ratio(n: u32, x: f32) -> f32 {
+    if x <= 0.0 { return 0.0 }
+    let r: f32 = 0.0
+    let k = n + x.to_u32() + 24
+    while k > n {
+        r = 1.0 / (2.0 * k.to_f32() / x + r)
+        k -= 1
+    }
+    r
+}
+
+/// Free-edge Kirchhoff circular plate determinant and coupling constant C for J_n(beta*r) + C * I_n(beta*r)/I_n(beta).
+fn kirchhoff(n: u32, beta: f32) -> (f32, f32) {
+    let nf = n.to_f32()
+    let jn = bessel(nf, beta)
+    let jn1 = bessel(nf + 1.0, beta)
+    let ir = i_ratio(n, beta)
+    let b2 = beta * beta
+    let om = 1.0 - POISSON
+    let mr_j = (-b2 + om * nf * (nf - 1.0)) * jn + om * beta * jn1
+    let mr_i = (b2 + om * nf * (nf - 1.0)) - om * beta * ir
+    let vr_j = (-b2 * nf - om * nf * nf * (nf - 1.0)) * jn + (b2 + om * nf * nf) * beta * jn1
+    let vr_i = (b2 * nf - om * nf * nf * (nf - 1.0)) + (b2 - om * nf * nf) * beta * ir
+    (mr_j * vr_i - mr_i * vr_j, -mr_j / mr_i)
+}
+
+/// Finds the first `need` free-edge circular Chladni eigenvalues `(beta, C)` for angular order `n`.
+fn free_modes(n: u32, need: u64) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    let x: f32 = if n == 0 { 2.0 } else { n.to_f32() + 0.5 }
+    let (fx, _) = kirchhoff(n, x)
+    let step: f32 = 0.75
+    while out.len() < need {
+        let xn = x + step
+        let (fxn, _) = kirchhoff(n, xn)
+        if fx == 0.0 || fxn == 0.0 || (fx < 0.0) != (fxn < 0.0) {
+            let lo = x
+            let hi = xn
+            let flo = fx
+            for _ in 0..14u64 {
+                let mid = 0.5 * (lo + hi)
+                let (fm, _) = kirchhoff(n, mid)
+                if fm == 0.0 || (flo < 0.0) != (fm < 0.0) {
+                    hi = mid
+                } else {
+                    lo = mid
+                    flo = fm
+                }
+            }
+            let root = 0.5 * (lo + hi)
+            let (_, c) = kirchhoff(n, root)
+            out.push((root, c))
+            x = root + 2.4
+            let (next_f, _) = kirchhoff(n, x)
+            fx = next_f
+        } else {
+            x = xn
+            fx = fxn
+        }
+    }
+    out
+}
 
 /// Distance from a point to a segment.
 @inline
@@ -116,7 +176,8 @@ pub fn seal_sign(byte: u32, mut out: [f32]) -> u32 {
 fn sign_width(ls: [u32]) -> f32 {
     let whole = std.f32.TAU * (2.0 * RIM - (RIM - WAVE))
     let word = (ls.len() + 1).to_f32()
-    whole / (std.f32.floor(whole / (0.088 * word) + 0.5) * word)
+    let reps = std.f32.max(std.f32.floor(whole / (0.088 * word) + 0.5), 1.0)
+    whole / (reps * word)
 }
 
 /// Height of the written ring at angle `a` and radius `r`. The word repeats on a spiral that runs inward.
@@ -213,11 +274,13 @@ fn mark(lines: [[f32; 4]], rings: [(f32, f32)], x: f32, y: f32) -> f32 {
 pub fn seal_break(plate: [u32], mut out: [u32], size: u32, tall: u32, frame: u32, force: f32, loose: u32) {
     let side = size.to_u64()
     let height = tall.to_u64()
-    if side < 64 || height < side || plate.len() < side * side || out.len() < side * height { return }
+    if side == 0 || height < side || plate.len() < side * side || out.len() < side * height { return }
     let pad = (height - side) / 2
     for i in 0..side * height { out[i] = GROUND }
     for i in 0..side * side { out[pad * side + i] = plate[i] }
-    let burst = loose != 0 && (force > 0.35 || noise(frame / 20, 0xb1u32) % 17 == 0)
+    if side < 64 { return }
+    let f = std.f32.max(force, 0.0)
+    let burst = loose != 0 && (f > 0.35 || noise(frame / 20, 0xb1u32) % 17 == 0)
     let count: u32 = if burst { 7 } else { 2 }
     let unit = side.to_f32() / 1000.0
     for i in 0..count {
@@ -228,10 +291,10 @@ pub fn seal_break(plate: [u32], mut out: [u32], size: u32, tall: u32, frame: u32
         let spot = (h & 0xffffu32).to_f32() / 65536.0
         if i < 2 { spot = if spot < 0.5 { spot * 0.5 + 0.02 } else { spot * 0.5 + 0.4 } }
         let left = (spot * side.to_f32()).to_u64()
-        let strip = ((9.0 + (g % 14).to_f32()) * unit).to_u64()
+        let strip = std.num.max(((9.0 + (g % 14).to_f32()) * unit).to_u64(), 1)
         let steps = 3 + ((h >> 16) % 6).to_u64()
         // Each strip drops one more step than the strip before it.
-        let drop = ((4.0 + ((g >> 8) % 22).to_f32()) * unit * (1.0 + force)).to_u64()
+        let drop = std.num.max(((4.0 + ((g >> 8) % 22).to_f32()) * unit * (1.0 + f)).to_u64(), 1)
         let up = (g >> 20) & 1 == 0
         let hold = if (g >> 21) & 3 == 0 { side * (3 + ((g >> 23) % 5).to_u64()) / 10 } else { side }
         for x in left..left + strip * steps {
@@ -254,33 +317,77 @@ pub fn seal_break(plate: [u32], mut out: [u32], size: u32, tall: u32, frame: u32
 /// Writes the wave of `text` on an `n` by `n` grid, scaled to -1..1. Returns the symmetry.
 @export("seal_field")
 pub fn seal_field(text: [u8], mut field: [f32], n: u32) -> u32 {
+    let side = n.to_u64()
+    if side < 2 || field.len() < side * side { return 0 }
     let ls = letters(text)
     let sym = symmetry(ls)
-    let side = n.to_u64()
-    if field.len() < side * side { return 0 }
-    let radial: Vec<f32> = []
-    for _ in 0..ORDERS * RADII { radial.push(0.0) }
+    let radial: Vec<f32> = Vec.filled(ORDERS * RADII, 0.0)
+    // Accumulate signed amplitudes per (order, radial eigenmode) so long words evaluate each mode at most once.
+    let weights: Vec<f32> = Vec.filled(ORDERS * MODES, 0.0)
     for i in 0..ls.len() {
         let l = ls[i]
         let order = (l.to_u64() + i) % ORDERS
-        let turns = order.to_f32() * sym.to_f32()
-        // A wave of high order starts far from the centre, so give it a shorter wavelength.
-        let k = (rings(l, i) + turns * 0.32) * std.f32.PI
+        let m_idx = (l % 9).to_u64() + i % 3
         let sign: f32 = if (l / 4 + i.to_u32()) % 2 == 0 { 1.0 } else { -1.0 }
-        for r in 0..RADII {
-            let x = r.to_f32() / (RADII - 1).to_f32() * k
-            radial[order * RADII + r] += sign * bessel(turns, x)
+        let amp = sign / (1.0 + 0.08 * (l / 9).to_f32() + 0.05 * (i % 5).to_f32())
+        weights[order * MODES + m_idx] += amp
+    }
+    let start_r = (CORE / WAVE * (RADII - 1).to_f32()).to_u64()
+    let r_min = if start_r >= 2 { start_r - 2 } else { 0 }
+    for order in 0..ORDERS {
+        let max_idx: u64 = 0
+        let any = false
+        for m_idx in 0..MODES {
+            if weights[order * MODES + m_idx].abs() > 0.000001 {
+                any = true
+                max_idx = m_idx
+            }
         }
+        if !any { continue }
+        let turns = order.to_u32() * sym
+        // Mode m_idx = 0..10 maps to the (m_idx + 2)-th free-edge Kirchhoff circular eigenmode.
+        let modes = free_modes(turns, max_idx + 2)
+        let nf = turns.to_f32()
+        for m_idx in 0..max_idx + 1 {
+            let amp = weights[order * MODES + m_idx]
+            if amp.abs() <= 0.000001 { continue }
+            let (beta, c) = modes[m_idx + 1]
+            let dx = beta / (RADII - 1).to_f32()
+            // Integrate d/dx ln(I_n(x)) = n/x + I_{n+1}(x)/I_n(x) backward from rim r = RADII - 1.
+            let log_i: f32 = 0.0
+            let r = RADII - 1
+            while true {
+                let x = r.to_f32() * dx
+                let ib: f32 = if log_i > -20.0 { std.f32.exp(log_i) } else { 0.0 }
+                radial[order * RADII + r] += amp * (bessel(nf, x) + c * ib)
+                if r == r_min { break }
+                if log_i > -20.0 {
+                    let xm = (r.to_f32() - 0.5) * dx
+                    log_i -= (nf / xm + i_ratio(turns, xm)) * dx
+                }
+                r -= 1
+            }
+        }
+    }
+    // The star joins every point of the figure to a far one. Its lines are still, like the edges of the wave.
+    let skip = (sym - 1) / 2
+    let reach = WAVE * std.f32.cos(std.f32.PI * skip.to_f32() / sym.to_f32())
+    let rays: Vec<(f32, f32)> = []
+    for i in 0..sym {
+        let a = std.f32.PI * (2 * i + skip).to_f32() / sym.to_f32()
+        rays.push((std.f32.sin(a), -std.f32.cos(a)))
     }
     let peak: f32 = 0.0001
     let half = (side - 1).to_f32() * 0.5
     // The wave is its own mirror image, so the right half gives the left half.
+    // Skip far < CORE so the overwritten center does not pollute visible-annulus normalization.
     for y in 0..side {
         let dy = (y.to_f32() - half) / half
         for x in side / 2..side {
             let dx = (x.to_f32() - half) / half
             let far = (dx * dx + dy * dy).sqrt()
             if far > WAVE { break }
+            if far < CORE { continue }
             let d = far / WAVE * (RADII - 1).to_f32()
             let r = d.to_u64()
             let r1 = if r + 1 < RADII { r + 1 } else { r }
@@ -304,27 +411,24 @@ pub fn seal_field(text: [u8], mut field: [f32], n: u32) -> u32 {
                 let b = radial[o * RADII + r1]
                 u += (a + (b - a) * f) * w[o]
             }
-            field[y * side + x] = u
-            peak = std.f32.max(peak, u.abs())
+            let edge = std.f32.min(WAVE - far, far - CORE)
+            let calm = std.f32.min(edge * 25.0, 1.0)
+            for ray in rays { calm = calm * std.f32.min((dx * ray.0 + dy * ray.1 - reach).abs() * 40.0, 1.0) }
+            let val = if ls.is_empty() { calm } else { u * calm }
+            field[y * side + x] = val
+            if !ls.is_empty() { peak = std.f32.max(peak, val.abs()) }
         }
     }
-    // The star joins every point of the figure to a far one. Its lines are still, like the edges of the wave.
-    let skip = (sym - 1) / 2
-    let reach = WAVE * std.f32.cos(std.f32.PI * skip.to_f32() / sym.to_f32())
     let stave = sigil(ls)
-    let rays: Vec<(f32, f32)> = []
-    for i in 0..sym {
-        let a = std.f32.PI * (2 * i + skip).to_f32() / sym.to_f32()
-        rays.push((std.f32.sin(a), -std.f32.cos(a)))
-    }
+    let wide = sign_width(ls)
+    let sx = std.f32.min(0.027, wide * 0.35)
     let signs: Vec<[f32; 4]> = []
     for l in ls {
         for i in 0..STROKES {
             let p = stroke(l, i)
-            signs.push([p[0] * 0.027, p[1] * 0.041, p[2] * 0.027, p[3] * 0.041])
+            signs.push([p[0] * sx, p[1] * 0.041, p[2] * sx, p[3] * 0.041])
         }
     }
-    let wide = sign_width(ls)
     for y in 0..side {
         let dy = (y.to_f32() - half) / half
         for x in side / 2..side {
@@ -341,14 +445,12 @@ pub fn seal_field(text: [u8], mut field: [f32], n: u32) -> u32 {
                 field[at] = rise(script(signs, wide, a, far))
                 field[twin] = rise(script(signs, wide, -a, far))
             } else {
-                let u: f32 = 0.0
-                if far < CORE {
-                    u = -rise(mark(stave.0, stave.1, dx, dy))
+                let u: f32 = if far < CORE {
+                    -rise(mark(stave.0, stave.1, dx, dy))
+                } else if ls.is_empty() {
+                    field[at]
                 } else {
-                    let edge = std.f32.min(WAVE - far, far - CORE)
-                    let calm = std.f32.min(edge * 25.0, 1.0)
-                    for ray in rays { calm = calm * std.f32.min((dx * ray.0 + dy * ray.1 - reach).abs() * 40.0, 1.0) }
-                    u = if ls.is_empty() { calm } else { field[at] / peak * calm }
+                    field[at] / peak
                 }
                 field[at] = u
                 field[twin] = u
@@ -379,11 +481,24 @@ pub fn seal_chord(byte: u32, mut out: [f32]) -> u32 {
         [0.0, 5.0, 10.0, 14.0, 17.0],
     ]
     let shape = shapes[l % 7]
-    // The next letters of the same shape open it: one or two inner voices go up an octave.
+    // Open upper inner voices (v = 2, 3) by an octave; none collide with voice 4.
     let lift = l / 7 % 3
+    let notes: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
     for v in 0..VOICES {
-        let up: f32 = if v > 0 && v <= lift { 12.0 } else { 0.0 }
-        out[v] = 110.0 * std.f32.exp2((shape[v] + up) / 12.0)
+        let up: f32 = if v >= 2 && v < 2 + lift { 12.0 } else { 0.0 }
+        notes[v] = shape[v] + up
+    }
+    for i in 1..VOICES {
+        let key = notes[i]
+        let j = i
+        while j > 0 && notes[j - 1] > key {
+            notes[j] = notes[j - 1]
+            j -= 1
+        }
+        notes[j] = key
+    }
+    for v in 0..VOICES {
+        out[v] = 110.0 * std.f32.exp2(notes[v] / 12.0)
     }
     VOICES.to_u32()
 }
@@ -418,7 +533,8 @@ pub fn seal_step(mut grains: [f32], field: [f32], n: u32, drive: f32, frame: u32
     let side = n.to_u64()
     if side < 4 || field.len() < side * side { return }
     let half = (side - 1).to_f32() * 0.5
-    let last = (side - 2).to_f32() + 0.999
+    let last = (side - 1).to_f32()
+    let max_cell = side - 2
     let zero = std.simd.f32x4.splat(0.0)
     let one = std.simd.f32x4.splat(1.0)
     let scale = std.simd.f32x4.splat(half)
@@ -429,29 +545,36 @@ pub fn seal_step(mut grains: [f32], field: [f32], n: u32, drive: f32, frame: u32
         let light = std.simd.f32x4.load_slice(grains, g + 5 * LANES)
         let fx = std.simd.f32x4.clamp((x + one) * scale, 0.0, last)
         let fy = std.simd.f32x4.clamp((y + one) * scale, 0.0, last)
-        let ix = std.simd.f32x4.to_u32(fx)
-        let iy = std.simd.f32x4.to_u32(fy)
-        let tx = fx - std.simd.u32x4.to_f32(ix)
-        let ty = fy - std.simd.u32x4.to_f32(iy)
-        // The four heights around each grain.
-        let cx = std.simd.u32x4.to_array(ix)
-        let cy = std.simd.u32x4.to_array(iy)
+        let cx = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(fx))
+        let cy = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(fy))
+        let ix_a: [u32; 4] = [0, 0, 0, 0]
+        let iy_a: [u32; 4] = [0, 0, 0, 0]
         let near: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
         let right = near
         let below = near
         let across = near
-        let bits: [u32; 4] = [0, 0, 0, 0]
-        let more = bits
+        let kx = near
+        let ky = near
         for k in 0..LANES {
-            let at = cy[k].to_u64() * side + cx[k].to_u64()
+            // Clamp in integer space so f32 rounding at side >= 16384 cannot access field[at + side + 1] OOB.
+            let x0 = std.num.min(cx[k].to_u64(), max_cell)
+            let y0 = std.num.min(cy[k].to_u64(), max_cell)
+            ix_a[k] = x0.to_u32()
+            iy_a[k] = y0.to_u32()
+            let at = y0 * side + x0
             near[k] = field[at]
             right[k] = field[at + 1]
             below[k] = field[at + side]
             across[k] = field[at + side + 1]
             let h = noise((q * LANES + k).to_u32(), frame)
-            bits[k] = h & 0xffffu32
-            more[k] = h >> 16
+            // Isotropic uniform-disk kick so cardinal and diagonal shakes have equal reach.
+            let rad = ((h & 0xffffu32).to_f32() / 65535.0).sqrt()
+            let ang = (h >> 16).to_f32() / 65536.0 * std.f32.TAU
+            kx[k] = rad * std.f32.cos(ang)
+            ky[k] = rad * std.f32.sin(ang)
         }
+        let tx = std.simd.f32x4.clamp(fx - std.simd.u32x4.to_f32(std.simd.u32x4.from_array(ix_a)), 0.0, 1.0)
+        let ty = std.simd.f32x4.clamp(fy - std.simd.u32x4.to_f32(std.simd.u32x4.from_array(iy_a)), 0.0, 1.0)
         let a = std.simd.f32x4.from_array(near)
         let b = std.simd.f32x4.from_array(right)
         let c = std.simd.f32x4.from_array(below)
@@ -471,9 +594,8 @@ pub fn seal_step(mut grains: [f32], field: [f32], n: u32, drive: f32, frame: u32
         let high = std.simd.f32x4.abs(u)
         let shake = std.simd.f32x4.splat(0.0032) + light * std.simd.f32x4.splat(0.004)
             + (std.simd.f32x4.splat(drive) + light * std.simd.f32x4.splat(0.35)) * (std.simd.f32x4.splat(0.002) + std.simd.f32x4.splat(0.028) * high)
-        let unit = std.simd.f32x4.splat(1.0 / 32767.5)
-        let nx = x + mx * hop + (std.simd.u32x4.to_f32(std.simd.u32x4.from_array(bits)) * unit - one) * shake
-        let ny = y + my * hop + (std.simd.u32x4.to_f32(std.simd.u32x4.from_array(more)) * unit - one) * shake
+        let nx = x + mx * hop + std.simd.f32x4.from_array(kx) * shake
+        let ny = y + my * hop + std.simd.f32x4.from_array(ky) * shake
         if push > 0.0 {
             let ox = nx - std.simd.f32x4.splat(px)
             let oy = ny - std.simd.f32x4.splat(py)
@@ -540,8 +662,8 @@ pub fn seal_draw(grains: [f32], mut glow: [f32], mut px: [u32], size: u32, keep:
             }
         }
     }
+    let zero = std.simd.f32x4.splat(0.0)
     let fade = std.simd.f32x4.splat(keep)
-    let full = std.simd.f32x4.splat(255.0)
     let ground = std.simd.u32x4.splat(GROUND)
     for y in 0..side {
         // Only the part of the row that crosses the plate can hold light.
@@ -560,22 +682,37 @@ pub fn seal_draw(grains: [f32], mut glow: [f32], mut px: [u32], size: u32, keep:
             let r = std.simd.f32x4.load_slice(glow, l + LANES)
             let b = std.simd.f32x4.load_slice(glow, l + 2 * LANES)
             if std.simd.f32x4.reduce_add(s + r + b) < 0.004 {
+                std.simd.f32x4.store_slice(zero, mut glow, l)
+                std.simd.f32x4.store_slice(zero, mut glow, l + LANES)
+                std.simd.f32x4.store_slice(zero, mut glow, l + 2 * LANES)
                 std.simd.u32x4.store_slice(ground, mut px, at)
                 continue
             }
             std.simd.f32x4.store_slice(s * fade, mut glow, l)
             std.simd.f32x4.store_slice(r * fade, mut glow, l + LANES)
             std.simd.f32x4.store_slice(b * fade, mut glow, l + 2 * LANES)
-            s = s / (one + s)
-            r = r / (one + r)
-            b = b / (one + b)
-            let red = std.simd.f32x4.min(tone(6.0, 236.0, 232.0, 34.0, s, r, b), full)
-            let green = std.simd.f32x4.min(tone(6.0, 232.0, 44.0, 66.0, s, r, b), full)
-            let blue = std.simd.f32x4.min(tone(5.0, 222.0, 36.0, 226.0, s, r, b), full)
-            let v = std.simd.f32x4.to_u32(red) | (std.simd.f32x4.to_u32(green) * std.simd.u32x4.splat(256)) | (std.simd.f32x4.to_u32(blue) * std.simd.u32x4.splat(65536)) | std.simd.u32x4.splat(0xff000000u32)
+            // Combine linear-light ground, bone, red and ultramarine, tone-map preserving hue, then encode sRGB.
+            let lr = tone(0.001821, 0.8861, 0.8532, 0.0194, s, r, b)
+            let lg = tone(0.001821, 0.8532, 0.0301, 0.0630, s, r, b)
+            let lb = tone(0.001518, 0.7666, 0.0207, 0.7976, s, r, b)
+            let hi = std.simd.f32x4.max(zero, std.simd.f32x4.max(lr, std.simd.f32x4.max(lg, lb)))
+            let inv = one / (one + hi)
+            let v = srgb4(lr * inv) | (srgb4(lg * inv) * std.simd.u32x4.splat(256)) | (srgb4(lb * inv) * std.simd.u32x4.splat(65536)) | std.simd.u32x4.splat(0xff000000u32)
             std.simd.u32x4.store_slice(v, mut px, at)
         }
     }
+}
+
+/// Vectorized IEC 61966-2-1 linear-to-sRGB OETF mapped to 8-bit channels `0..=255` (< 0.4 LSB error).
+@inline
+fn srgb4(linear: simd<f32, 4>) -> simd<u32, 4> {
+    let x = std.simd.f32x4.clamp(linear, 0.0, 1.0)
+    let s = std.simd.f32x4.sqrt(x)
+    let poly = (((std.simd.f32x4.splat(-61.397778) * s + std.simd.f32x4.splat(174.30803)) * s
+        - std.simd.f32x4.splat(209.62126)) * s + std.simd.f32x4.splat(360.19305)) * s - std.simd.f32x4.splat(8.816253)
+    let low = x * std.simd.f32x4.splat(3294.6)
+    let v = std.simd.f32x4.select(x <= std.simd.f32x4.splat(0.0031308), low, poly)
+    std.simd.f32x4.to_u32(std.simd.f32x4.clamp(v + std.simd.f32x4.splat(0.5), 0.0, 255.0))
 }
 
 /// One color channel of four pixels: the ground and the three lights.
@@ -712,4 +849,200 @@ test "every letter sings a chord in A minor inside the range of a choir" {
         }
     }
     assert seal_chord(32, mut c) == 0
+}
+
+test "seal_field guards n = 0 and n = 1 without trapping or NaN, and root is clean" {
+    let f16: Vec<f32> = Vec.filled(16, 0.0)
+    assert seal_field(std.bytes.of_str("blood"), mut f16, 0) == 0
+    let f1: Vec<f32> = [0.0]
+    assert seal_field(std.bytes.of_str("blood"), mut f1, 1) == 0
+    assert f1[0] == 0.0
+    let f4: Vec<f32> = Vec.filled(4, 0.0)
+    let sym = seal_field(std.bytes.of_str("blood"), mut f4, 2)
+    assert sym >= 5 && sym <= 11
+    for v in f4 { assert v == v && v.abs() <= 1.0001 }
+    assert root(0) == 0
+    assert root(0x5ea1) == 0
+}
+
+test "visible wave annulus normalizes to peak ~1.0 and uses free-edge Kirchhoff eigenvalues" {
+    let m0 = free_modes(0, 2)
+    assert (m0[0].0 - 3.0005).abs() < 0.01
+    assert (m0[1].0 - 6.2003).abs() < 0.01
+    let words: [str; 3] = ["blood", "a", "rabbit"]
+    let side: u64 = 128
+    let half = (side - 1).to_f32() * 0.5
+    for word in words {
+        let f: Vec<f32> = Vec.filled(side * side, 0.0)
+        let _ = seal_field(std.bytes.of_str(word), mut f, side.to_u32())
+        let peak: f32 = 0.0
+        for y in 0..side {
+            let dy = (y.to_f32() - half) / half
+            for x in 0..side {
+                let dx = (x.to_f32() - half) / half
+                let far = (dx * dx + dy * dy).sqrt()
+                let u = f[y * side + x]
+                assert u == u && u.abs() <= 1.0001
+                if far >= CORE && far <= WAVE { peak = std.f32.max(peak, u.abs()) }
+            }
+        }
+        assert peak > 0.99 && peak <= 1.0001
+    }
+}
+
+test "seal_break preserves plate below side 64 and keeps active breaks at side 64" {
+    let empty: Vec<u32> = [0xff112233u32]
+    let out0: Vec<u32> = [0xff445566u32]
+    seal_break(empty, mut out0, 0, 1, 0, 0.0, 0)
+    assert out0[0] == 0xff445566u32
+
+    let s60: u64 = 60
+    let h79: u64 = 79
+    let p60: Vec<u32> = []
+    for i in 0..s60 * s60 { p60.push(0xff010000u32 | i.to_u32()) }
+    let q60: Vec<u32> = Vec.filled(s60 * h79, 0)
+    seal_break(p60, mut q60, s60.to_u32(), h79.to_u32(), 12, 1.0, 1)
+    let pad = (h79 - s60) / 2
+    for y in 0..h79 {
+        for x in 0..s60 {
+            let got = q60[y * s60 + x]
+            if y >= pad && y < pad + s60 {
+                assert got == p60[(y - pad) * s60 + x]
+            } else {
+                assert got == GROUND
+            }
+        }
+    }
+
+    let s64: u64 = 64
+    let h84: u64 = 84
+    let p64: Vec<u32> = []
+    for i in 0..s64 * s64 { p64.push(0xff010000u32 | i.to_u32()) }
+    let plain: Vec<u32> = Vec.filled(s64 * h84, GROUND)
+    let pad64 = (h84 - s64) / 2
+    for i in 0..s64 * s64 { plain[pad64 * s64 + i] = p64[i] }
+    let q64: Vec<u32> = Vec.filled(s64 * h84, 0)
+    let shifted = false
+    for frame in 0..20u32 {
+        seal_break(p64, mut q64, s64.to_u32(), h84.to_u32(), frame, 0.0, 1)
+        if q64 != plain { shifted = true }
+    }
+    assert shifted
+}
+
+test "long words of 240+ characters keep finite sign_width and render the script ring" {
+    let raw: Vec<u8> = []
+    for i in 0..240u64 { raw.push((97u64 + i % 26).to_u8()) }
+    let ls = letters(raw)
+    let w = sign_width(ls)
+    assert w == w && w > 0.0 && w < 1.0
+    let side: u64 = 128
+    let half = (side - 1).to_f32() * 0.5
+    let f: Vec<f32> = Vec.filled(side * side, 0.0)
+    let sym = seal_field(raw, mut f, side.to_u32())
+    assert sym >= 5 && sym <= 11
+    let strokes_visible = false
+    for y in 0..side {
+        let dy = (y.to_f32() - half) / half
+        for x in 0..side {
+            let dx = (x.to_f32() - half) / half
+            let far = (dx * dx + dy * dy).sqrt()
+            let u = f[y * side + x]
+            assert u == u && u.abs() <= 1.0001
+            if far > WAVE + 0.03 && far < RIM - 0.03 {
+                let border = rise(std.f32.min(far - WAVE, RIM - far))
+                if u < border - 0.05 { strokes_visible = true }
+            }
+        }
+    }
+    assert strokes_visible
+}
+
+test "every letter chord has 5 distinct voices sorted strictly ascending" {
+    let c: Vec<f32> = Vec.filled(VOICES, 0.0)
+    for b in 0..36u32 {
+        let byte = if b < 26 { 97 + b } else { 22 + b }
+        assert seal_chord(byte, mut c) == VOICES.to_u32()
+        for v in 0..VOICES - 1 {
+            assert c[v] < c[v + 1]
+            assert c[v + 1] - c[v] > 1.0
+        }
+    }
+}
+
+test "seal_draw zeroes sub-threshold glow and applies hue-preserving tone map with sRGB OETF" {
+    let side: u64 = 16
+    let grains: Vec<f32> = []
+    let glow: Vec<f32> = Vec.filled(side * side * LIGHT, 0.0)
+    let px: Vec<u32> = Vec.filled(side * side, 0)
+    // Center quad (y = 8, q = 2 -> at = 136, l = 408) is inside the plate.
+    let at = 8 * side + 8
+    let l = at * LIGHT
+    glow[l] = 0.0035
+    seal_draw(grains, mut glow, mut px, side.to_u32(), 0.5, 0.0)
+    for k in 0..LANES * LIGHT { assert glow[l + k] == 0.0 }
+    assert px[at] == GROUND
+
+    // Above-threshold glow decays cleanly to exact 0.0 after several frames.
+    glow[l] = 0.05
+    for _ in 0..16u64 { seal_draw(grains, mut glow, mut px, side.to_u32(), 0.5, 0.0) }
+    for k in 0..LANES * LIGHT { assert glow[l + k] == 0.0 }
+
+    // Mid-tone bone uses sRGB OETF (linear ~0.30 encodes well above raw linear 0.30 * 255 = 77).
+    glow[l] = 0.5
+    seal_draw(grains, mut glow, mut px, side.to_u32(), 0.0, 0.0)
+    let bone_r = px[at] & 255u32
+    assert bone_r > 140 && bone_r < 220
+
+    // Intense red stays vivid red (hue-preserving Reinhard, no independent-channel clip to white/yellow).
+    glow[l] = 0.0
+    glow[l + LANES] = 50.0
+    seal_draw(grains, mut glow, mut px, side.to_u32(), 0.0, 0.0)
+    let red_r = px[at] & 255u32
+    let red_g = (px[at] >> 8) & 255u32
+    let red_b = (px[at] >> 16) & 255u32
+    assert red_r >= 250 && red_g < 65 && red_b < 55
+}
+
+test "seal_step uses isotropic circular shake and guards boundary cells safely" {
+    let side: u64 = 16
+    let field: Vec<f32> = Vec.filled(side * side, 0.0)
+    let count: u64 = 4000
+    let grains: Vec<f32> = Vec.filled(count * STRIDE, 0.0)
+    // Heavy grains (light = 0) at origin on flat zero field: shake = 0.0032 + 1.0 * 0.002 = 0.0052.
+    seal_step(mut grains, field, side.to_u32(), 1.0, 42, 0.0, 0.0, 0.0)
+    let max_shake: f32 = 0.0052
+    let sum_card: f32 = 0.0
+    let sum_diag: f32 = 0.0
+    for i in 0..count {
+        let g = i / LANES * LANES * STRIDE + i % LANES
+        let nx = grains[g]
+        let ny = grains[g + LANES]
+        let dist = std.f32.hypot(nx, ny)
+        assert dist <= max_shake + 0.0001
+        sum_card += nx * nx
+        let d45 = (nx + ny) * 0.70710678
+        sum_diag += d45 * d45
+    }
+    let ratio = sum_diag / sum_card
+    assert ratio > 0.90 && ratio < 1.10
+
+    // Boundary corners on minimum side = 4 must never trap OOB.
+    let small_f: Vec<f32> = Vec.filled(16, 0.25)
+    let edge_g: Vec<f32> = Vec.filled(LANES * STRIDE, 0.0)
+    edge_g[0] = 1.0
+    edge_g[1] = -1.0
+    edge_g[2] = 1.0
+    edge_g[3] = -1.0
+    edge_g[4] = 1.0
+    edge_g[5] = 1.0
+    edge_g[6] = -1.0
+    edge_g[7] = -1.0
+    seal_step(mut edge_g, small_f, 4, 1.0, 1, 0.0, 0.0, 0.0)
+    for k in 0..LANES {
+        let rx = edge_g[k]
+        let ry = edge_g[k + LANES]
+        assert rx == rx && ry == ry
+        assert rx * rx + ry * ry <= 1.0
+    }
 }
