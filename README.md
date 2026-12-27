@@ -19,7 +19,7 @@ Each letter sings a chord. The same word always makes the same seal.
 
 Install these tools first:
 
-- [Blood](https://github.com/anomalyco/blood) 0.0.19 or later
+- [Blood](https://github.com/anomalyco/blood) 0.0.25
 - Clang with `wasm-ld`
 - Node and `just`
 - Chromium

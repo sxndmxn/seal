@@ -3,4 +3,5 @@ Package {
     version: "0.1.0"
     entry: "seal.root"
     ffi: Ffi { symbols: ["seal_*"] }
+    toolchain: "0.0.25"
 }
