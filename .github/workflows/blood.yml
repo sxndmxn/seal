@@ -8,6 +8,7 @@ on:
       - '**/blood-lint.json'
       - justfile
       - page.html
+      - gpu.js
       - .github/workflows/blood.yml
   push:
     branches: [master]

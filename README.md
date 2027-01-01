@@ -66,9 +66,14 @@ The design follows Vodou veves, the seals of the Goetia, Icelandic staves, Arama
 
 ## How it works
 
-[`main.blood`](main.blood) calculates the wave, moves the grains, draws the plate, breaks it and picks the chords, compiled to WebAssembly. [`page.html`](page.html) handles the keys, the sound and the window.
+[`main.blood`](main.blood) compiles to WebAssembly. It calculates the wave, spreads the grains, places the breaks and picks the chords.
+[`page.html`](page.html) handles the keys, the sound and the window.
 
-`just test` runs all checks.
+[`gpu.js`](gpu.js) moves the grains and draws each frame with WebGL 2. The graphics card keeps the grains and their trails between frames.
+WebAssembly draws the frames when the browser lacks graphics support. It also draws the PNG files from `just frames`.
+Small rounding differences can move individual grains by a pixel or more between renderers.
+
+`just test` checks the Blood package. On a computer with graphics acceleration, `just test-gpu` compares both renderers and checks that the same input repeats exactly.
 
 ## License
 
