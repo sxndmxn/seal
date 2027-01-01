@@ -206,17 +206,14 @@ fn mark(lines: [[f32; 4]], rings: [(f32, f32)], x: f32, y: f32) -> f32 {
     d
 }
 
-/// Copies a square picture to a taller one and breaks it in clean vertical steps.
-/// The extra height above and below gives moved strips free space. Two breaks hold for seconds.
-/// `force` is 0..1. When `loose` is not 0, a hard strike adds breaks that change three times each second.
-@export("seal_break")
-pub fn seal_break(plate: [u32], mut out: [u32], size: u32, tall: u32, frame: u32, force: f32, loose: u32) {
-    let side = size.to_u64()
-    let height = tall.to_u64()
-    if side < 64 || height < side || plate.len() < side * side || out.len() < side * height { return }
+/// One vertical step. All positions refer to the taller output image.
+@derive(Copy)
+struct Strip { left: u64, end: u64, top: u64, hold: u64, until: u64 }
+
+/// Both renderers apply the same strips in order. A later strip replaces any earlier one.
+fn strips(side: u64, height: u64, frame: u32, force: f32, loose: u32, draw: Strip -> () from {}) {
+    if side < 64 { return }
     let pad = (height - side) / 2
-    for i in 0..side * height { out[i] = GROUND }
-    for i in 0..side * side { out[pad * side + i] = plate[i] }
     let burst = loose != 0 && (force > 0.35 || noise(frame / 20, 0xb1u32) % 17 == 0)
     let count: u32 = if burst { 7 } else { 2 }
     let unit = side.to_f32() / 1000.0
@@ -234,18 +231,62 @@ pub fn seal_break(plate: [u32], mut out: [u32], size: u32, tall: u32, frame: u32
         let drop = ((4.0 + ((g >> 8) % 22).to_f32()) * unit * (1.0 + force)).to_u64()
         let up = (g >> 20) & 1 == 0
         let hold = if (g >> 21) & 3 == 0 { side * (3 + ((g >> 23) % 5).to_u64()) / 10 } else { side }
-        for x in left..left + strip * steps {
-            if x >= side { break }
-            let step = drop * ((x - left) / strip + 1)
-            let shift = if step < pad { step } else { pad }
-            let gap = (x - left) % strip < 2
-            for y in 0..height {
-                // `at` counts from `pad` rows above the plate, so it never goes below 0.
-                let at = if up { y + shift } else if y >= shift { y - shift } else { 0 }
-                // A held strip repeats one row of the picture for a short distance.
-                if hold < side && y > pad + hold && y < pad + hold + drop * 12 { at = pad + hold }
-                let on = at >= pad && at < pad + side && !(gap && hold < side && y > pad + hold)
-                out[y * side + x] = if on { plate[(at - pad) * side + x] } else { GROUND }
+        let row = if hold < side { pad + hold } else { height }
+        for j in 0..steps {
+            let x = left + strip * j
+            if x >= side || strip == 0 { break }
+            let shift = std.num.min(drop * (j + 1), pad)
+            let top = if up { pad - shift } else { pad + shift }
+            draw(Strip { left: x, end: std.num.min(x + strip, side), top, hold: row, until: std.num.min(row + drop * 12, height) })
+        }
+    }
+}
+
+/// The graphics card needs only four integers per column: top, held row, end of hold and gap flag.
+@export("seal_columns")
+pub fn seal_columns(mut out: [u32], size: u32, tall: u32, frame: u32, force: f32, loose: u32) {
+    let side = size.to_u64()
+    let height = tall.to_u64()
+    if height < side || out.len() < side * 4 { return }
+    for x in 0..side {
+        out[x * 4] = (tall - size) / 2
+        out[x * 4 + 1] = tall
+        out[x * 4 + 2] = tall
+        out[x * 4 + 3] = 0
+    }
+    strips(side, height, frame, force, loose) { s =>
+        for x in s.left..s.end {
+            out[x * 4] = s.top.to_u32()
+            out[x * 4 + 1] = s.hold.to_u32()
+            out[x * 4 + 2] = s.until.to_u32()
+            out[x * 4 + 3] = if x - s.left < 2 { 1 } else { 0 }
+        }
+    }
+}
+
+/// Copies the plate between two margins. Move one row of a strip at a time for contiguous reads.
+@export("seal_break")
+pub fn seal_break(plate: [u32], mut out: [u32], size: u32, tall: u32, frame: u32, force: f32, loose: u32) {
+    let side = size.to_u64()
+    let height = tall.to_u64()
+    if side < 64 || height < side || plate.len() < side * side || out.len() < side * height { return }
+    let pad = (height - side) / 2
+    let start = pad * side
+    let end = start + side * side
+    std.slice.fill(mut out[0..start], GROUND)
+    let _ = std.slice.copy_from(mut out[start..end], plate)
+    std.slice.fill(mut out[end..side * height], GROUND)
+    strips(side, height, frame, force, loose) { s =>
+        let width = s.end - s.left
+        for y in 0..height {
+            let dst = y * side + s.left
+            let row = if y > s.hold && y < s.until { s.hold - pad } else if y >= s.top { y - s.top } else { side }
+            if row < side {
+                let src = row * side + s.left
+                let _ = std.slice.copy_from(mut out[dst..dst + width], plate[src..src + width])
+                if y > s.hold { std.slice.fill(mut out[dst..dst + std.num.min(width, 2)], GROUND) }
+            } else {
+                std.slice.fill(mut out[dst..dst + width], GROUND)
             }
         }
     }
@@ -411,6 +452,17 @@ fn weight(i: u64) -> f32 {
     std.f32.smoothstep(0.5, 0.75, w)
 }
 
+/// Truncate four nonnegative coordinates or color channels below 2^23 together.
+/// At 2^23 an f32 has unit spacing. Undo any upward rounding before reading the low bits.
+@inline(always)
+fn whole(v: simd<f32, 4>) -> simd<u32, 4> {
+    let base = std.simd.f32x4.splat(8388608.0)
+    let rounded = base + v
+    let down = std.simd.f32x4.select(rounded - base > v, rounded - std.simd.f32x4.splat(1.0), rounded)
+    let x = std.simd.f32x4.to_array(down)
+    std.simd.u32x4.from_array([x[0].to_bits(), x[1].to_bits(), x[2].to_bits(), x[3].to_bits()]) & std.simd.u32x4.splat(0x7fffffu32)
+}
+
 /// Moves each grain once. `drive` is how hard the plate shakes, 0..1.
 /// The pointer pushes grains out of a circle at (`px`, `py`) when `push` is above zero.
 @export("seal_step")
@@ -528,12 +580,13 @@ pub fn seal_draw(grains: [f32], mut glow: [f32], mut px: [u32], size: u32, keep:
         // A moving grain also marks the middle of its hop.
         for s in 0..2u64 {
             let t = std.simd.f32x4.splat(s.to_f32() * 0.5)
-            let ix = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(std.simd.f32x4.clamp((x + wx * t + one) * scale, 0.0, edge)))
-            let iy = std.simd.u32x4.to_array(std.simd.f32x4.to_u32(std.simd.f32x4.clamp((y + wy * t + one) * scale, 0.0, edge)))
+            let ix = std.simd.u32x4.to_array(whole(std.simd.f32x4.clamp((x + wx * t + one) * scale, 0.0, edge)))
+            let iy = std.simd.u32x4.to_array(whole(std.simd.f32x4.clamp((y + wy * t + one) * scale, 0.0, edge)))
             for k in 0..LANES {
                 if s == 1 && far[k] <= 0.006 { continue }
                 let cell = iy[k].to_u64() * side + ix[k].to_u64()
-                let at = cell / LANES * LANES * LIGHT + cell % LANES
+                // The size check above already bounds this product by the glow buffer length.
+                let at = (cell / LANES * LANES).wrapping_mul(LIGHT) + cell % LANES
                 glow[at] += still[k]
                 let lane = if turn[k] < 0.0 { 2 * LANES } else { LANES }
                 glow[at + lane] += color[k]
@@ -541,7 +594,6 @@ pub fn seal_draw(grains: [f32], mut glow: [f32], mut px: [u32], size: u32, keep:
         }
     }
     let fade = std.simd.f32x4.splat(keep)
-    let full = std.simd.f32x4.splat(255.0)
     let ground = std.simd.u32x4.splat(GROUND)
     for y in 0..side {
         // Only the part of the row that crosses the plate can hold light.
@@ -569,10 +621,10 @@ pub fn seal_draw(grains: [f32], mut glow: [f32], mut px: [u32], size: u32, keep:
             s = s / (one + s)
             r = r / (one + r)
             b = b / (one + b)
-            let red = std.simd.f32x4.min(tone(6.0, 236.0, 232.0, 34.0, s, r, b), full)
-            let green = std.simd.f32x4.min(tone(6.0, 232.0, 44.0, 66.0, s, r, b), full)
-            let blue = std.simd.f32x4.min(tone(5.0, 222.0, 36.0, 226.0, s, r, b), full)
-            let v = std.simd.f32x4.to_u32(red) | (std.simd.f32x4.to_u32(green) * std.simd.u32x4.splat(256)) | (std.simd.f32x4.to_u32(blue) * std.simd.u32x4.splat(65536)) | std.simd.u32x4.splat(0xff000000u32)
+            let red = tone(6.0, 236.0, 232.0, 34.0, s, r, b)
+            let green = tone(6.0, 232.0, 44.0, 66.0, s, r, b)
+            let blue = tone(5.0, 222.0, 36.0, 226.0, s, r, b)
+            let v = red | (green * std.simd.u32x4.splat(256)) | (blue * std.simd.u32x4.splat(65536)) | std.simd.u32x4.splat(0xff000000u32)
             std.simd.u32x4.store_slice(v, mut px, at)
         }
     }
@@ -580,8 +632,9 @@ pub fn seal_draw(grains: [f32], mut glow: [f32], mut px: [u32], size: u32, keep:
 
 /// One color channel of four pixels: the ground and the three lights.
 @inline
-fn tone(base: f32, bone: f32, red: f32, blue: f32, s: simd<f32, 4>, r: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> {
-    std.simd.f32x4.splat(base) + std.simd.f32x4.splat(bone) * s + std.simd.f32x4.splat(red) * r + std.simd.f32x4.splat(blue) * b
+fn tone(base: f32, bone: f32, red: f32, blue: f32, s: simd<f32, 4>, r: simd<f32, 4>, b: simd<f32, 4>) -> simd<u32, 4> {
+    let v = std.simd.f32x4.splat(base) + std.simd.f32x4.splat(bone) * s + std.simd.f32x4.splat(red) * r + std.simd.f32x4.splat(blue) * b
+    whole(std.simd.f32x4.clamp(v, 0.0, 255.0))
 }
 
 /// Reaches every export, so the linker keeps them all.
@@ -596,6 +649,7 @@ pub fn root(go: u32) -> u32 {
     seal_draw(grains, mut f, mut p, 1, 0.0, 0.0)
     let q: [u32; 1] = [0]
     seal_break(p, mut q, 1, 1, 0, 0.0, 0)
+    seal_columns(mut q, 1, 1, 0, 0.0, 0)
     seal_field([0u8], mut f, 1) + seal_sign(0, mut grains) + seal_chord(0, mut grains)
 }
 
@@ -675,6 +729,36 @@ test "each letter has its own sign" {
         assert !seen.contains(key)
         seen.push(key)
     }
+}
+
+test "drawing truncates fractional positions and color channels" {
+    // Four grains at 0.75, 1.5, 2.75 and 3 pixels along the top row.
+    let grains: [f32; 24] = [
+        -0.625, -0.25, 0.375, 0.5, -1.0, -1.0, -1.0, -1.0,
+        -0.625, -0.25, 0.375, 0.5, -1.0, -1.0, -1.0, -1.0,
+        0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ]
+    let glow = Vec.filled(16 * LIGHT, 0.0f32)
+    let px = Vec.filled(16, 0u32)
+    seal_draw(grains, mut glow, mut px, 4, 0.74, 1.0)
+    assert px[0] == 0xff747a7cu32
+    assert px[1] == 0xff1d24a5u32
+    assert px[2] == 0xffa0331du32
+    assert px[3] == px[0]
+}
+
+test "a later strip replaces an earlier gap in the column map" {
+    let columns = Vec.filled(256 * 4, 0u32)
+    seal_columns(mut columns, 256, 337, 0, 1.0, 1)
+    // The strip at 142 covers the gap at 145. Its next step starts at 147.
+    let x: u64 = 145 * 4
+    assert columns[x] == 47
+    assert columns[x + 1] == 219
+    assert columns[x + 2] == 303
+    assert columns[x + 3] == 0
+    assert columns[147 * 4 + 3] == 1
+    assert columns[148 * 4 + 3] == 1
+    assert columns[149 * 4 + 3] == 0
 }
 
 test "a break only moves pixels of the picture" {
